@@ -1,8 +1,6 @@
 // kafkaconn.nv — the socket, the version handshake, and the two caches
 // a Kafka client cannot work without.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[net]` AND `[net, time]`, AND NOTHING ELSE.  `std.net`'s calls —
 // `net.connect`, `net.send_bytes`, `net.recv_bytes`, `net.close`,
 // `net.set_recv_timeout` — declare `[net]` alone, so a client built on
@@ -46,18 +44,291 @@
 // It has one arm today.  Kafka's TLS has no in-band negotiation — a
 // port is either TLS or it is not — so a TLS arm carries its
 // configuration and is used from the first byte.  SASL is a pair of
-// ordinary requests that kafka-codec-nv 0.0.1 does not encode, so it
+// ordinary requests that kafka-codec-nv does not encode, so it
 // is a later release of that package and then of this one.  Both are
 // in the README's "What is not included" rather than half-present
 // here.
 
 use std.net
+use std.time
 use kafkaapi
 use kafkaclienterror
+use kafkaerror
 use kafkaframe
 use kafkarecords
 use kafkareq
 use kafkaresp
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// How many bytes one read asks for.
+//
+// Independent of the frame ceiling, which is the caller's and may be a
+// hundred megabytes: a read buffer that size would allocate the
+// ceiling before a single byte of it had arrived.
+fn recv_chunk_bytes() -> Int
+    65536
+
+// The shortest request deadline `check_options` accepts.
+//
+// A fetch holds the connection open for `max_wait_ms` — this package's
+// consumer defaults to five hundred milliseconds — so a deadline at or
+// below that tears the connection down and reconnects having fetched
+// nothing, which is the trap every Kafka client eventually writes.
+fn min_request_timeout_ms() -> Int
+    500
+
+// The smallest frame ceiling `check_options` accepts.
+fn min_frame_bytes() -> Int
+    1048576
+
+// The name this client reports in the `ApiVersions` handshake, which
+// is what a broker's metrics and logs show beside a connection.
+fn client_software_name() -> Str
+    "kafka-nv"
+
+// The version this package reports in the `ApiVersions` handshake.
+fn client_software_version() -> Str
+    "0.1.0"
+
+// Milliseconds since the Unix epoch, for a cache's age.
+//
+// `time.now` is whole seconds as a `Float`, so the millisecond field is
+// always `000`; a five-minute cache age does not need more, and a
+// `Mono` reading would not be comparable across processes.
+fn now_millis() -> Int [time]
+    time.unix_ts(time.now()) * 1000
+
+// The same connection carrying a different exchange.
+//
+// The exchange is the only field a call writes; a socket, an address
+// and a set of options are what the connection was opened with.
+fn with_exchange(c: Kconn, x: kafkaframe.KafkaExchange) -> Kconn
+    Kconn { sock: c.sock, address: c.address, options: c.options, exchange: x,
+            negotiated: c.negotiated, broker_version: c.broker_version }
+
+// One request into one exchange's table, with the codec's refusal
+// re-typed as this package's.
+fn send_with(x: kafkaframe.KafkaExchange, set: kafkarecords.KafkaCodecSet,
+             r: kafkareq.KafkaRequest) -> Result<kafkaframe.KafkaSendOut, kafkaclienterror.KclientFault>
+    match kafkaframe.send(x, r, set)
+        Ok(out) => Ok(out)
+        Err(f)  => Err(kafkaclienterror.of_codec_fault(f))
+
+// Everything an exchange's buffer already holds, decoded.
+fn drain_with(x: kafkaframe.KafkaExchange,
+              set: kafkarecords.KafkaCodecSet) -> Result<kafkaframe.KafkaDrained, kafkaclienterror.KclientFault>
+    match kafkaframe.drain(x, set)
+        Ok(d)  => Ok(d)
+        Err(f) => Err(kafkaclienterror.of_codec_fault(f))
+
+// One read, and whatever it completed.
+//
+// The deadline belongs to the socket — `connect` set `SO_RCVTIMEO` to
+// the request timeout — so `None` from a read is either that deadline
+// or a peer that went away, and `net.recv_would_block` is what tells
+// them apart.  A client that could not tell them apart would report a
+// quiet broker as a lost connection, or the reverse.
+fn step(c: Kconn, x: kafkaframe.KafkaExchange,
+        operation: Str) -> Result<kafkaframe.KafkaDrained, kafkaclienterror.KclientFault> [net, time]
+    let held = drain_with(x, c.options.codecs)!
+    if list.len(held.answers) > 0
+        // cov: skip — reached only when the exchange still holds an answer at the
+        // moment a read starts, and `await_replies` drains the exchange before it
+        // calls `step` and stops as soon as the answers it wants have arrived, so
+        // nothing is ever left in hand.
+        return Ok(held)
+    let chunk = net.recv_bytes(c.sock, recv_chunk_bytes())
+    match chunk
+        Some(b) => drain_with(kafkaframe.feed(held.exchange, b), c.options.codecs)
+        None    =>
+            if net.recv_would_block()
+                Err(kafkaclienterror.KclientTimedOut(operation, c.options.request_timeout_ms))
+            else
+                Err(kafkaclienterror.KclientConnectionLost(operation))
+
+// Read until `wanted` replies have arrived.
+//
+// `wanted` of zero answers with whatever the buffer already held,
+// without reading: a pipeline of requests that all expect no reply has
+// nothing to wait for.
+fn await_replies(c: Kconn, x: kafkaframe.KafkaExchange, wanted: Int,
+                 operation: Str) -> Result<kafkaframe.KafkaDrained, kafkaclienterror.KclientFault> [net, time]
+    var held = drain_with(x, c.options.codecs)!
+    while list.len(held.answers) < wanted
+        let advanced = step(c, held.exchange, operation)!
+        held = advanced
+    Ok(held)
+
+// The response out of each answer, in the order the requests went out.
+fn responses_of(answers: [kafkaframe.KafkaAnswered]) -> [kafkaresp.KafkaResponse]
+    let out: [kafkaresp.KafkaResponse] = answers |> list.map(a => a.response)
+    out
+
+// The topic of that name in a snapshot, or `None`.
+fn topic_named(cl: KconnCluster, topic: Str) -> ?KconnTopic
+    for t in cl.topics
+        if t.name == topic
+            return Some(t)
+    None
+
+// The partition of that index in a topic, or `None`.
+fn partition_of(t: KconnTopic, partition: Int) -> ?KconnPartition
+    for p in t.partitions
+        if p.index == partition
+            return Some(p)
+    None
+
+// The broker with that node id in a snapshot, or `None`.
+fn broker_with(cl: KconnCluster, node_id: Int) -> ?KconnAddress
+    for b in cl.brokers
+        if b.node_id == node_id
+            return Some(b)
+    None
+
+// Which broker leads one partition of a topic, or `None`.
+fn leader_in(cl: KconnCluster, t: KconnTopic, partition: Int) -> ?KconnAddress
+    let part = partition_of(t, partition)
+    match part
+        None    => None
+        Some(p) =>
+            // `-1` is "no leader right now", which is an election in
+            // progress and not a broker with a strange id.
+            if p.leader_id < 0
+                None
+            else
+                broker_with(cl, p.leader_id)
+
+// One topic out of a Metadata reply.
+fn topic_of(t: kafkaresp.KafkaTopicInfo) -> KconnTopic
+    var partitions: [KconnPartition] = []
+    for p in t.partitions
+        partitions = list.push(partitions,
+            KconnPartition { index: p.index, leader_id: p.leader_id,
+                             leader_epoch: p.leader_epoch, replica_nodes: p.replica_nodes,
+                             in_sync_nodes: p.isr_nodes })
+    KconnTopic { name: t.name, topic_id: t.topic_id, is_internal: t.is_internal,
+                 partitions: partitions }
+
+// A cluster snapshot out of a Metadata reply.
+//
+// A topic the reply named with an error code is LEFT OUT rather than
+// recorded with no partitions.  An entry with zero partitions would
+// make `partition_count` answer `Some(0)`, and a producer would then
+// take a key modulo zero; a missing entry answers `None`, which is a
+// metadata refresh — the same thing a client does about a topic that
+// is not there yet.
+fn cluster_of(m: kafkaresp.KafkaMetadataResponse, at_millis: Int) -> KconnCluster
+    var brokers: [KconnAddress] = []
+    for b in m.brokers
+        brokers = list.push(brokers,
+            KconnAddress { host: b.host, port: b.port, node_id: b.node_id })
+    var topics: [KconnTopic] = []
+    for t in m.topics
+        if t.error_code == kafkaerror.KafkaErrNone
+            topics = list.push(topics, topic_of(t))
+    KconnCluster { brokers: brokers, topics: topics, controller_id: m.controller_id,
+                   cluster_id: m.cluster_id, fetched_at_millis: at_millis, coordinators: [] }
+
+// A one-entry snapshot holding the group's coordinator, or the code
+// the broker refused the lookup with.
+//
+// The other fields are empty on purpose: this came from
+// `FindCoordinator`, which says nothing about brokers or topics, and
+// `merge_cluster` is what puts the two together.
+fn coordinator_of(group_id: Str, v: kafkaresp.KafkaFindCoordinatorResponse,
+                  at_millis: Int) -> Result<KconnCluster, kafkaclienterror.KclientFault>
+    let refusal = kafkaclienterror.of_error_code(v.error_code, "", -1)
+    match refusal
+        Some(f) => Err(f)
+        None    =>
+            let entry = KconnCoordinator {
+                group_id: group_id,
+                address: KconnAddress { host: v.host, port: v.port, node_id: v.node_id },
+                found_at_millis: at_millis }
+            Ok(KconnCluster { brokers: [], topics: [], controller_id: -1, cluster_id: "",
+                              fetched_at_millis: at_millis, coordinators: [entry] })
+
+// The versions a broker's `ApiVersions` reply settles, or the code it
+// refused with.
+//
+// The version table on the exchange stops being empty here, which is
+// what makes every later request send at a version the broker named.
+fn settle(c: Kconn,
+          v: kafkaresp.KafkaApiVersionsResponse) -> Result<Kconn, kafkaclienterror.KclientFault>
+    let refusal = kafkaclienterror.of_error_code(v.error_code, "", -1)
+    match refusal
+        Some(f) => Err(f)
+        None    =>
+            Ok(Kconn { sock: c.sock, address: c.address, options: c.options,
+                       exchange: kafkaframe.with_versions(c.exchange,
+                                                          kafkaapi.negotiate_all(v.api_keys)),
+                       negotiated: true,
+                       broker_version: version_note(v.api_keys) })
+
+// What the handshake learned about the broker's software, as a string.
+//
+// No response in this package carries a broker version string, and the
+// nearest thing the protocol has is the range a broker answers for
+// `ApiVersions` itself: v0 is 0.10.0, v1 is 0.10.2, v2 is 0.11 and v3
+// is 2.4 — which is exactly how a client tells one generation of Kafka
+// from another, so that is what this reports.
+fn version_note(keys: [kafkaapi.KafkaApiSupport]) -> Str
+    let wanted = kafkaapi.api_key_number(kafkaapi.KafkaApiVersions)
+    for s in keys
+        if s.key == wanted
+            return "ApiVersions v${s.min_version}-v${s.max_version}"
+    "ApiVersions unlisted"
+
+// The version of `ApiVersions` the handshake tries first.
+//
+// The newest this package speaks, because v3 is the version that
+// carries the client's software name and version (KIP-511), and a
+// broker that speaks only older ones answers `UNSUPPORTED_VERSION` —
+// which is the one refusal `handshake` retries at v0.
+fn api_versions_newest() -> Int
+    kafkaapi.supported_versions(kafkaapi.KafkaApiVersions).max
+
+// The `ApiVersions` request this client sends.
+fn api_versions_request() -> kafkareq.KafkaRequest
+    KafkaApiVersionsReq(
+        kafkareq.api_versions_request(client_software_name(), client_software_version()))
+
+// The exchange pinned to one version of one key.
+//
+// What `handshake` does before the first attempt: `kafkaframe.send`
+// picks this package's own minimum for a key before anything has been
+// negotiated, and the handshake has to name the version it wants.
+fn pin_version(x: kafkaframe.KafkaExchange, k: kafkaapi.KafkaApiKey,
+               v: Int) -> kafkaframe.KafkaExchange
+    // Bound first, and spelled without the module in front of it: a
+    // qualified struct literal is a parse error on 0.20.2.
+    let support = KafkaApiSupport { key: kafkaapi.api_key_number(k),
+                                    min_version: v, max_version: v }
+    kafkaframe.with_versions(x, [support])
+
+// The handshake at v0, for a broker that refused the newest version.
+//
+// v0 is what every broker since 0.10 speaks.  An `ApiVersions` v0
+// REPLY carries no version list — the field arrived in v1 — so the
+// negotiated table comes back empty and every later request is sent at
+// this package's own minimum for its key, which was the state before
+// the handshake ran.
+fn api_versions_zero(c: Kconn) -> Result<Kconn, kafkaclienterror.KclientFault> [net, time]
+    // Reached by a broker that refuses `ApiVersions` v3 with
+    // UNSUPPORTED_VERSION; the edge suite's fake broker answers that
+    // refusal and then the v0 retry.
+    let pinned = pin_version(c.exchange, kafkaapi.KafkaApiVersions, 0)
+    let outcome = call(with_exchange(c, pinned), api_versions_request())!
+    let response = outcome.response
+    let conn = outcome.conn
+    match response
+        kafkaresp.KafkaApiVersionsResp(v) => settle(conn, v)
+        // cov: skip — the `_` arm of a match over the response enum, which has to be
+        // complete: the codec picks the response by the api key the correlation id
+        // was sent under, so an ApiVersions request cannot decode as another api's answer.
+        _                                 => Err(KclientBadConfig("handshake",
+                                             "the broker answered a handshake with something else"))
 
 // How bytes get to a broker.
 //
@@ -200,7 +471,7 @@ pub struct KconnClusterReply
 //     println("${kafkaconn.address("broker-1", 9092).port}")
 // ```
 pub fn address(host: Str, port: Int) -> KconnAddress
-    todo("kafka-nv.kafkaconn.address")
+    KconnAddress { host: host, port: port, node_id: -1 }
 
 // Sensible options for one local broker: 127.0.0.1 port 9092,
 // plaintext, a five-second connect deadline, a thirty-second request
@@ -214,7 +485,14 @@ pub fn address(host: Str, port: Int) -> KconnAddress
 //     println(kafkaconn.default_options("orders-indexer").client_id)
 // ```
 pub fn default_options(client_id: Str) -> KconnOptions
-    todo("kafka-nv.kafkaconn.default_options")
+    KconnOptions { client_id: client_id,
+                   bootstrap: [address("127.0.0.1", 9092)],
+                   transport: KconnPlaintext,
+                   connect_timeout_ms: 5000,
+                   request_timeout_ms: 30000,
+                   max_frame_bytes: 104857600,
+                   metadata_max_age_ms: 300000,
+                   codecs: kafkarecords.no_codecs() }
 
 // The same options with a bootstrap list.
 //
@@ -227,7 +505,11 @@ pub fn default_options(client_id: Str) -> KconnOptions
 //     println("${list.len(o.bootstrap)}")
 // ```
 pub fn with_bootstrap(o: KconnOptions, brokers: [KconnAddress]) -> KconnOptions
-    todo("kafka-nv.kafkaconn.with_bootstrap")
+    KconnOptions { client_id: o.client_id, bootstrap: brokers, transport: o.transport,
+                   connect_timeout_ms: o.connect_timeout_ms,
+                   request_timeout_ms: o.request_timeout_ms,
+                   max_frame_bytes: o.max_frame_bytes,
+                   metadata_max_age_ms: o.metadata_max_age_ms, codecs: o.codecs }
 
 // The same options with compression codecs supplied.
 //
@@ -235,11 +517,18 @@ pub fn with_bootstrap(o: KconnOptions, brokers: [KconnAddress]) -> KconnOptions
 // snappy-nv's, lz4-nv's or zstd-nv's functions here.  One that does
 // not links no compression library at all.
 pub fn with_codecs(o: KconnOptions, codecs: kafkarecords.KafkaCodecSet) -> KconnOptions
-    todo("kafka-nv.kafkaconn.with_codecs")
+    KconnOptions { client_id: o.client_id, bootstrap: o.bootstrap, transport: o.transport,
+                   connect_timeout_ms: o.connect_timeout_ms,
+                   request_timeout_ms: o.request_timeout_ms,
+                   max_frame_bytes: o.max_frame_bytes,
+                   metadata_max_age_ms: o.metadata_max_age_ms, codecs: codecs }
 
 // The same options with the two deadlines.
 pub fn with_timeouts(o: KconnOptions, connect_ms: Int, request_ms: Int) -> KconnOptions
-    todo("kafka-nv.kafkaconn.with_timeouts")
+    KconnOptions { client_id: o.client_id, bootstrap: o.bootstrap, transport: o.transport,
+                   connect_timeout_ms: connect_ms, request_timeout_ms: request_ms,
+                   max_frame_bytes: o.max_frame_bytes,
+                   metadata_max_age_ms: o.metadata_max_age_ms, codecs: o.codecs }
 
 // The fault in an unusable set of options, or `None`.
 //
@@ -257,7 +546,19 @@ pub fn with_timeouts(o: KconnOptions, connect_ms: Int, request_ms: Int) -> Kconn
 //         None    => println("usable")
 // ```
 pub fn check_options(o: KconnOptions) -> ?kafkaclienterror.KclientFault
-    todo("kafka-nv.kafkaconn.check_options")
+    if list.len(o.bootstrap) == 0
+        return Some(kafkaclienterror.KclientBadConfig("bootstrap",
+                                                      "there is nowhere to start"))
+    if o.request_timeout_ms <= min_request_timeout_ms()
+        return Some(kafkaclienterror.KclientBadConfig("request_timeout_ms",
+                   "${o.request_timeout_ms} is not longer than a ${min_request_timeout_ms()}-millisecond fetch poll, so a long poll would disconnect itself"))
+    if o.max_frame_bytes < min_frame_bytes()
+        return Some(kafkaclienterror.KclientBadConfig("max_frame_bytes",
+                   "${o.max_frame_bytes} is below the ${min_frame_bytes()} bytes a response may legitimately need"))
+    if o.metadata_max_age_ms <= 0
+        return Some(kafkaclienterror.KclientBadConfig("metadata_max_age_ms",
+                   "a snapshot would be stale before it was fetched"))
+    None
 
 // ── connecting ───────────────────────────────────────────────────────
 
@@ -279,7 +580,20 @@ pub fn check_options(o: KconnOptions) -> ?kafkaclienterror.KclientFault
 // ```
 pub fn connect(o: KconnOptions,
                a: KconnAddress) -> Result<Kconn, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconn.connect")
+    let unusable = check_options(o)
+    if let Some(f) = unusable
+        return Err(f)
+    match net.connect_timeout(a.host, a.port, o.connect_timeout_ms)
+        None    => Err(kafkaclienterror.KclientConnectFailed(a.host, a.port,
+                       "no connection within ${o.connect_timeout_ms} milliseconds"))
+        Some(s) =>
+            // The deadline is a socket option and the first read is
+            // where a failure to set it would show.
+            let _ = net.set_recv_timeout(s, o.request_timeout_ms)
+            Ok(Kconn { sock: s, address: a, options: o,
+                       exchange: kafkaframe.with_max_frame_bytes(kafkaframe.exchange(o.client_id),
+                                                                  o.max_frame_bytes),
+                       negotiated: false, broker_version: "" })
 
 // Send `ApiVersions` and settle a version per API.
 //
@@ -287,7 +601,24 @@ pub fn connect(o: KconnOptions,
 // module comment.  A broker that refuses even the `ApiVersions`
 // version sent is retried at v0, which every broker since 0.10 speaks.
 pub fn handshake(c: Kconn) -> Result<Kconn, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconn.handshake")
+    // The newest this package speaks, so that the software name and
+    // version v3 carries (KIP-511) reach a broker that can read them.
+    let pinned = pin_version(c.exchange, kafkaapi.KafkaApiVersions, api_versions_newest())
+    let outcome = call(with_exchange(c, pinned), api_versions_request())!
+    let response = outcome.response
+    let conn = outcome.conn
+    match response
+        kafkaresp.KafkaApiVersionsResp(v) =>
+            if v.error_code == kafkaerror.KafkaErrUnsupportedVersion
+                // A broker older than 2.4 refuses rather than closing
+                // the connection, so the handshake is retried at v0.
+                api_versions_zero(conn)
+            else
+                settle(conn, v)
+        _                                 =>
+            // cov: skip — the same completeness arm as the v0 handshake above.
+            Err(kafkaclienterror.KclientBadConfig("handshake",
+                "the broker answered an ApiVersions request with something else"))
 
 // Connect and handshake.
 //
@@ -305,7 +636,8 @@ pub fn handshake(c: Kconn) -> Result<Kconn, kafkaclienterror.KclientFault> [net,
 // ```
 pub fn connect_and_handshake(o: KconnOptions,
                              a: KconnAddress) -> Result<Kconn, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconn.connect_and_handshake")
+    let opened = connect(o, a)!
+    handshake(opened)
 
 // Try every address in the bootstrap list until one answers.
 //
@@ -325,15 +657,36 @@ pub fn connect_and_handshake(o: KconnOptions,
 //         Err(_) => println("none of them answered")
 // ```
 pub fn bootstrap(o: KconnOptions) -> Result<Kconn, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconn.bootstrap")
+    let unusable = check_options(o)
+    if let Some(f) = unusable
+        return Err(f)
+    var conn: ?Kconn = None
+    var found = false
+    var last = ""
+    var tried = 0
+    for a in o.bootstrap
+        // Every address is tried in order and the first one that
+        // answers wins, which is what makes the list worth having.
+        if not found
+            tried = tried + 1
+            match connect(o, a)
+                Ok(c)  =>
+                    conn = Some(c)
+                    found = true
+                Err(f) =>
+                    last = kafkaclienterror.message(f)
+    match conn
+        Some(c) => Ok(c)
+        None    => Err(kafkaclienterror.KclientNoBroker(tried, last))
 
 // Close the socket.
 pub fn close(c: Kconn) -> ?kafkaclienterror.KclientFault [net]
-    todo("kafka-nv.kafkaconn.close")
+    net.close(c.sock)
+    None
 
 // Whether the handshake has run.
 pub fn is_ready(c: Kconn) -> Bool
-    todo("kafka-nv.kafkaconn.is_ready")
+    c.negotiated
 
 // Which version this connection will send a request at.
 //
@@ -341,7 +694,7 @@ pub fn is_ready(c: Kconn) -> Bool
 // to know whether a field it wants to set will survive the encode —
 // `kafkareq.check_encodable` is the other half of that question.
 pub fn protocol_version(c: Kconn, k: kafkaapi.KafkaApiKey) -> Int
-    todo("kafka-nv.kafkaconn.protocol_version")
+    kafkaframe.version_for(c.exchange, k)
 
 // ── exchanging ───────────────────────────────────────────────────────
 
@@ -366,7 +719,18 @@ pub fn protocol_version(c: Kconn, k: kafkaapi.KafkaApiKey) -> Int
 // ```
 pub fn call(c: Kconn,
             r: kafkareq.KafkaRequest) -> Result<KconnReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconn.call")
+    let operation = kafkaapi.api_key_name(kafkareq.request_api_key(r))
+    let out = send_with(c.exchange, c.options.codecs, r)!
+    if not out.expects_response
+        return Err(kafkaclienterror.KclientBadConfig("request",
+                   "${operation} expects no reply; send_only is the call for it"))
+    if not net.send_bytes(c.sock, out.bytes)
+        return Err(kafkaclienterror.KclientConnectionLost(operation))
+    let held = await_replies(c, out.exchange, 1, operation)!
+    // `await_replies` does not answer until it has decoded one
+    // response, so index zero is in range.
+    let answered = list.get(held.answers, 0)
+    Ok(KconnReply { conn: with_exchange(c, held.exchange), response: answered.response })
 
 // Send a request that expects no reply.
 //
@@ -377,7 +741,17 @@ pub fn call(c: Kconn,
 // deadline to consult when nothing is awaited.
 pub fn send_only(c: Kconn,
                  r: kafkareq.KafkaRequest) -> Result<Kconn, kafkaclienterror.KclientFault> [net]
-    todo("kafka-nv.kafkaconn.send_only")
+    let operation = kafkaapi.api_key_name(kafkareq.request_api_key(r))
+    let out = send_with(c.exchange, c.options.codecs, r)!
+    // A request that expects a reply is refused rather than sent: its
+    // entry would sit in the correlation table forever and the NEXT
+    // response on this connection would be matched against it.
+    if out.expects_response
+        return Err(kafkaclienterror.KclientBadConfig("request",
+                   "${operation} expects a reply; call is the call for it"))
+    if not net.send_bytes(c.sock, out.bytes)
+        return Err(kafkaclienterror.KclientConnectionLost(operation))
+    Ok(with_exchange(c, out.exchange))
 
 // Send several requests in one write and read all their replies.
 //
@@ -389,7 +763,28 @@ pub fn send_only(c: Kconn,
 // order, so the replies come back in the order they were sent.
 pub fn pipeline(c: Kconn,
                 requests: [kafkareq.KafkaRequest]) -> Result<KconnReplies, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconn.pipeline")
+    var exchange = c.exchange
+    var parts: [Bytes] = []
+    // How many replies are owed.  A produce with `acks = 0` is in the
+    // write and not in the count, which is the whole reason the
+    // codec's send answers `expects_response`.
+    var wanted = 0
+    for r in requests
+        let out = send_with(exchange, c.options.codecs, r)!
+        exchange = out.exchange
+        parts = list.push(parts, bytes.clone(out.bytes))
+        if out.expects_response
+            wanted = wanted + 1
+    // One write for the whole pipeline, and only when there is
+    // something in it: a pipeline of nothing is not a write of
+    // nothing.
+    if list.len(parts) > 0
+        let whole = bytes.concat(parts)
+        if not net.send_bytes(c.sock, whole)
+            return Err(kafkaclienterror.KclientConnectionLost("a pipeline write"))
+    let held = await_replies(c, exchange, wanted, "a pipeline read")!
+    Ok(KconnReplies { conn: with_exchange(c, held.exchange),
+                      responses: responses_of(held.answers) })
 
 // ── the two caches ───────────────────────────────────────────────────
 
@@ -402,7 +797,8 @@ pub fn pipeline(c: Kconn,
 //     println("${list.len(kafkaconn.empty_cluster().brokers)}")   // 0
 // ```
 pub fn empty_cluster() -> KconnCluster
-    todo("kafka-nv.kafkaconn.empty_cluster")
+    KconnCluster { brokers: [], topics: [], controller_id: -1, cluster_id: "",
+                   fetched_at_millis: 0, coordinators: [] }
 
 // Ask a broker for the metadata of some topics, or of all of them.
 //
@@ -411,7 +807,22 @@ pub fn empty_cluster() -> KconnCluster
 // that wanted none would not be calling this.
 pub fn fetch_metadata(c: Kconn,
                       topics: [Str]) -> Result<KconnClusterReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconn.fetch_metadata")
+    // An empty list is the null-topics form, which asks for every
+    // topic in the cluster; `metadata_request([])` would ask for none.
+    let request = if list.len(topics) == 0
+        KafkaMetadataReq(kafkareq.metadata_for_all_topics())
+    else
+        KafkaMetadataReq(kafkareq.metadata_request(topics))
+    let outcome = call(c, request)!
+    let response = outcome.response
+    let conn = outcome.conn
+    match response
+        kafkaresp.KafkaMetadataResp(v) =>
+            Ok(KconnClusterReply { conn: conn, cluster: cluster_of(v, now_millis()) })
+        _                              =>
+            // cov: skip — the same completeness arm, for a Metadata reply.
+            Err(kafkaclienterror.KclientBadConfig("metadata",
+                "a Metadata request was answered with something else"))
 
 // Merge a fresh snapshot into an older one, keeping the coordinators.
 //
@@ -419,7 +830,10 @@ pub fn fetch_metadata(c: Kconn,
 // coordinators survive because they came from a different request and
 // a `Metadata` reply says nothing about them.
 pub fn merge_cluster(old: KconnCluster, fresh: KconnCluster) -> KconnCluster
-    todo("kafka-nv.kafkaconn.merge_cluster")
+    KconnCluster { brokers: fresh.brokers, topics: fresh.topics,
+                   controller_id: fresh.controller_id, cluster_id: fresh.cluster_id,
+                   fetched_at_millis: fresh.fetched_at_millis,
+                   coordinators: old.coordinators }
 
 // Whether a snapshot is older than the options allow.
 //
@@ -433,8 +847,10 @@ pub fn merge_cluster(old: KconnCluster, fresh: KconnCluster) -> KconnCluster
 // fn main() [io]
 //     println("${kafkaconn.is_stale(kafkaconn.empty_cluster(), 1789000000000, 300000)}")
 // ```
-pub fn is_stale(cl: KconnCluster, now_millis: Int, max_age_ms: Int) -> Bool
-    todo("kafka-nv.kafkaconn.is_stale")
+pub fn is_stale(cl: KconnCluster, at_millis: Int, max_age_ms: Int) -> Bool
+    // Strictly older, so an age of exactly the ceiling is still fresh
+    // and a snapshot taken at the instant asked about never is.
+    at_millis - cl.fetched_at_millis > max_age_ms
 
 // Which broker leads a partition, or `None`.
 //
@@ -451,7 +867,10 @@ pub fn is_stale(cl: KconnCluster, now_millis: Int, max_age_ms: Int) -> Bool
 //         None    => println("refresh the metadata first")
 // ```
 pub fn leader_for(cl: KconnCluster, topic: Str, partition: Int) -> ?KconnAddress
-    todo("kafka-nv.kafkaconn.leader_for")
+    let t = topic_named(cl, topic)
+    match t
+        None        => None
+        Some(found) => leader_in(cl, found, partition)
 
 // How many partitions a topic has in this snapshot, or `None`.
 //
@@ -459,36 +878,67 @@ pub fn leader_for(cl: KconnCluster, topic: Str, partition: Int) -> ?KconnAddress
 // which is why a produce to an unknown topic is a metadata refresh and
 // not a failure.
 pub fn partition_count(cl: KconnCluster, topic: Str) -> ?Int
-    todo("kafka-nv.kafkaconn.partition_count")
+    let t = topic_named(cl, topic)
+    match t
+        None        => None
+        Some(found) => Some(list.len(found.partitions))
 
 // The leader epoch of a partition, or `-1`.
 //
 // Sent back in a fetch so the broker can refuse a read from a log its
 // leader change truncated — `KafkaErrFencedLeaderEpoch`.
 pub fn leader_epoch(cl: KconnCluster, topic: Str, partition: Int) -> Int
-    todo("kafka-nv.kafkaconn.leader_epoch")
+    let t = topic_named(cl, topic)
+    match t
+        None        => -1
+        Some(found) =>
+            let p = partition_of(found, partition)
+            match p
+                None       => -1
+                Some(part) => part.leader_epoch
 
 // Every broker in the snapshot.
 pub fn brokers_of(cl: KconnCluster) -> [KconnAddress]
-    todo("kafka-nv.kafkaconn.brokers_of")
+    // A copy, because the answer is a list the caller may write and
+    // the cache's own list is not a caller's to write.
+    cl.brokers[:]
 
 // Every partition index of a topic in the snapshot.
 //
 // What a consumer subscribing to a topic turns into an assignment, and
 // what an administrative report iterates.
 pub fn partitions_of(cl: KconnCluster, topic: Str) -> [Int]
-    todo("kafka-nv.kafkaconn.partitions_of")
+    let t = topic_named(cl, topic)
+    match t
+        None        => []
+        Some(found) =>
+            let out: [Int] = found.partitions |> list.map(p => p.index)
+            out
 
 // Ask which broker coordinates a group.
 //
 // `FindCoordinator`, not `Metadata` — the second of the two lookups.
 pub fn find_coordinator(c: Kconn,
                         group_id: Str) -> Result<KconnClusterReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconn.find_coordinator")
+    let request = KafkaFindCoordinatorReq(kafkareq.find_coordinator_request(group_id))
+    let outcome = call(c, request)!
+    let response = outcome.response
+    let conn = outcome.conn
+    match response
+        kafkaresp.KafkaFindCoordinatorResp(v) =>
+            let found = coordinator_of(group_id, v, now_millis())!
+            Ok(KconnClusterReply { conn: conn, cluster: found })
+        _                                     =>
+            // cov: skip — the same completeness arm, for a FindCoordinator reply.
+            Err(kafkaclienterror.KclientBadConfig("find_coordinator",
+                "a FindCoordinator request was answered with something else"))
 
 // Which broker coordinates a group in this snapshot, or `None`.
 pub fn coordinator_for(cl: KconnCluster, group_id: Str) -> ?KconnAddress
-    todo("kafka-nv.kafkaconn.coordinator_for")
+    for c in cl.coordinators
+        if c.group_id == group_id
+            return Some(c.address)
+    None
 
 // Drop a group's coordinator from the snapshot.
 //
@@ -497,4 +947,10 @@ pub fn coordinator_for(cl: KconnCluster, group_id: Str) -> ?KconnAddress
 // because refreshing everything on a coordinator move would refetch a
 // cluster's worth of partition data to learn one address.
 pub fn forget_coordinator(cl: KconnCluster, group_id: Str) -> KconnCluster
-    todo("kafka-nv.kafkaconn.forget_coordinator")
+    var kept: [KconnCoordinator] = []
+    for c in cl.coordinators
+        if c.group_id != group_id
+            kept = list.push(kept, c)
+    KconnCluster { brokers: cl.brokers, topics: cl.topics, controller_id: cl.controller_id,
+                   cluster_id: cl.cluster_id, fetched_at_millis: cl.fetched_at_millis,
+                   coordinators: kept }

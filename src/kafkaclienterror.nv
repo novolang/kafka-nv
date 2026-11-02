@@ -2,8 +2,6 @@
 // and a Kafka cluster, and what each one means the program should do
 // next.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THREE SOURCES OF FAILURE, KEPT APART BECAUSE THE FIXES ARE
 // DIFFERENT.  A codec refusal means the bytes did not decode — the
 // connection is suspect and nothing can be said about the topic.  A
@@ -72,7 +70,7 @@ pub enum KclientFault
     KclientBadConfig(field: Str, detail: Str)
     // Something this release cannot do, with the reason.  The
     // administrative writes are the whole of this variant's use
-    // today: kafka-codec-nv 0.0.1 does not encode `CreateTopics`,
+    // today: kafka-codec-nv does not encode `CreateTopics`,
     // `DeleteTopics` or `CreatePartitions`, so `kafkaadmin` refuses
     // them by name rather than pretending.  See the README's Status.
     KclientNotSupported(what: Str, why: Str)
@@ -109,10 +107,8 @@ impl Error for KclientFault
     // The one-line message: `kafkaclienterror.message`'s sentence,
     // naming what failed and the topic, partition or group it was
     // about.
-    //
-    // Panics with `not implemented` until the bodies land.
     fn message(self) -> Str
-        todo("kafka-nv.KclientFault.message")
+        message(self)
 
 // One line naming what went wrong, for a report a person reads.
 //
@@ -123,7 +119,40 @@ impl Error for KclientFault
 //     println(kafkaclienterror.message(KclientNoLeader("orders", 3)))
 // ```
 pub fn message(f: KclientFault) -> Str
-    todo("kafka-nv.kafkaclienterror.message")
+    match f
+        KclientCodecFault(inner)                  =>
+            kafkaerror.fault_message(inner)
+        KclientBrokerError(c, topic, partition)   =>
+            if partition < 0
+                "the broker answered ${kafkaerror.error_code_name(c)} about ${topic}"
+            else
+                "the broker answered ${kafkaerror.error_code_name(c)} about ${topic}[${partition}]"
+        KclientConnectFailed(host, port, detail)  =>
+            "could not connect to ${host}:${port}: ${detail}"
+        KclientConnectionLost(during)             =>
+            "the connection was lost during ${during}"
+        KclientTimedOut(operation, ms)            =>
+            "${operation} did not finish within ${ms} milliseconds"
+        KclientNoBroker(tried, detail)            =>
+            "none of ${tried} bootstrap addresses answered: ${detail}"
+        KclientNoLeader(topic, partition)         =>
+            "no broker leads ${topic}[${partition}]"
+        KclientNoCoordinator(group_id)            =>
+            "no broker coordinates group ${group_id}"
+        KclientBadConfig(field, detail)           =>
+            "configuration: ${field} ${detail}"
+        KclientNotSupported(what, why)            =>
+            "${what} is not supported: ${why}"
+        KclientRecordTooLarge(bytes_given, limit) =>
+            "a ${bytes_given}-byte record cannot fit a ${limit}-byte request"
+        KclientOffsetUnknown(topic, partition)    =>
+            "no position for ${topic}[${partition}] and the reset policy refuses to guess one"
+        KclientRebalanceRequired(group_id)        =>
+            "group ${group_id} is rebalancing and this member must rejoin"
+        KclientFenced(detail)                     =>
+            "fenced: ${detail}"
+        KclientClosed(what)                       =>
+            "${what} is closed"
 
 // A short stable word for a metric label: `"no_leader"`,
 // `"rebalance_required"`, `"record_too_large"`.
@@ -138,7 +167,22 @@ pub fn message(f: KclientFault) -> Str
 //     println(kafkaclienterror.code(KclientNoLeader("orders", 3)))   // no_leader
 // ```
 pub fn code(f: KclientFault) -> Str
-    todo("kafka-nv.kafkaclienterror.code")
+    match f
+        KclientCodecFault(_)          => "codec_fault"
+        KclientBrokerError(_, _, _)   => "broker_error"
+        KclientConnectFailed(_, _, _) => "connect_failed"
+        KclientConnectionLost(_)      => "connection_lost"
+        KclientTimedOut(_, _)         => "timed_out"
+        KclientNoBroker(_, _)         => "no_broker"
+        KclientNoLeader(_, _)         => "no_leader"
+        KclientNoCoordinator(_)       => "no_coordinator"
+        KclientBadConfig(_, _)        => "bad_config"
+        KclientNotSupported(_, _)     => "not_supported"
+        KclientRecordTooLarge(_, _)   => "record_too_large"
+        KclientOffsetUnknown(_, _)    => "offset_unknown"
+        KclientRebalanceRequired(_)   => "rebalance_required"
+        KclientFenced(_)              => "fenced"
+        KclientClosed(_)              => "closed"
 
 // Whether sending the same request again could succeed.
 //
@@ -153,7 +197,26 @@ pub fn code(f: KclientFault) -> Str
 //     println("${kafkaclienterror.is_retriable(KclientNoLeader("orders", 3))}")
 // ```
 pub fn is_retriable(f: KclientFault) -> Bool
-    todo("kafka-nv.kafkaclienterror.is_retriable")
+    match f
+        // The broker's own verdict on whether the same bytes could
+        // succeed; the codec's predicates are the ones that know.
+        KclientBrokerError(c, _, _)   => kafkaerror.is_retriable(c)
+        KclientConnectFailed(_, _, _) => true
+        KclientConnectionLost(_)      => true
+        KclientTimedOut(_, _)         => true
+        KclientNoBroker(_, _)         => true
+        KclientNoLeader(_, _)         => true
+        KclientNoCoordinator(_)       => true
+        KclientRebalanceRequired(_)   => true
+        // A codec fault is a statement about bytes, and the same bytes
+        // produce it again.
+        KclientCodecFault(_)          => false
+        KclientBadConfig(_, _)        => false
+        KclientNotSupported(_, _)     => false
+        KclientRecordTooLarge(_, _)   => false
+        KclientOffsetUnknown(_, _)    => false
+        KclientFenced(_)              => false
+        KclientClosed(_)              => false
 
 // Whether the client's map of which broker leads which partition is
 // stale.
@@ -161,14 +224,20 @@ pub fn is_retriable(f: KclientFault) -> Bool
 // A retry without a `Metadata` request first gets the same answer for
 // as long as it keeps trying — see the module comment.
 pub fn needs_metadata_refresh(f: KclientFault) -> Bool
-    todo("kafka-nv.kafkaclienterror.needs_metadata_refresh")
+    match f
+        KclientBrokerError(c, _, _) => kafkaerror.needs_metadata_refresh(c)
+        KclientNoLeader(_, _)       => true
+        _                           => false
 
 // Whether the client's group-coordinator cache is stale.
 //
 // A separate lookup from the metadata one, with its own cache and its
 // own staleness.
 pub fn needs_coordinator_refresh(f: KclientFault) -> Bool
-    todo("kafka-nv.kafkaclienterror.needs_coordinator_refresh")
+    match f
+        KclientBrokerError(c, _, _) => kafkaerror.needs_coordinator_refresh(c)
+        KclientNoCoordinator(_)     => true
+        _                           => false
 
 // Whether the SOCKET must be replaced before anything else is tried.
 //
@@ -186,7 +255,10 @@ pub fn needs_coordinator_refresh(f: KclientFault) -> Bool
 //     println("${kafkaclienterror.needs_reconnect(KclientConnectionLost("produce"))}")
 // ```
 pub fn needs_reconnect(f: KclientFault) -> Bool
-    todo("kafka-nv.kafkaclienterror.needs_reconnect")
+    match f
+        KclientConnectionLost(_) => true
+        KclientCodecFault(inner) => kafkaerror.is_fatal_to_connection(inner)
+        _                        => false
 
 // Whether the failure is a fault in the PROGRAM's own configuration
 // rather than in the cluster.
@@ -196,7 +268,10 @@ pub fn needs_reconnect(f: KclientFault) -> Bool
 // a client that retried them would produce a stream of failures that
 // looks like a cluster outage.
 pub fn is_configuration_fault(f: KclientFault) -> Bool
-    todo("kafka-nv.kafkaclienterror.is_configuration_fault")
+    match f
+        KclientBadConfig(_, _)      => true
+        KclientRecordTooLarge(_, _) => true
+        _                           => false
 
 // Wrap a codec fault.
 //
@@ -207,7 +282,7 @@ pub fn is_configuration_fault(f: KclientFault) -> Bool
 //     println(kafkaclienterror.code(kafkaclienterror.of_codec_fault(KafkaBadMagic(1))))
 // ```
 pub fn of_codec_fault(f: kafkaerror.KafkaFault) -> KclientFault
-    todo("kafka-nv.kafkaclienterror.of_codec_fault")
+    KclientCodecFault(f)
 
 // Turn a broker's error code for a topic and partition into a fault,
 // or `None` when the code is `KafkaErrNone`.
@@ -225,7 +300,9 @@ pub fn of_codec_fault(f: kafkaerror.KafkaFault) -> KclientFault
 //         None    => println("that partition succeeded")
 // ```
 pub fn of_error_code(c: kafkaerror.KafkaErrorCode, topic: Str, partition: Int) -> ?KclientFault
-    todo("kafka-nv.kafkaclienterror.of_error_code")
+    match c
+        KafkaErrNone => None
+        _            => Some(KclientBrokerError(c, topic, partition))
 
 // The broker error code a fault carries, or `None`.
 //
@@ -233,4 +310,6 @@ pub fn of_error_code(c: kafkaerror.KafkaErrorCode, topic: Str, partition: Int) -
 // than on this package's taxonomy — a consumer treating
 // `KafkaErrMemberIdRequired` as routine, for instance.
 pub fn error_code_of(f: KclientFault) -> ?kafkaerror.KafkaErrorCode
-    todo("kafka-nv.kafkaclienterror.error_code_of")
+    match f
+        KclientBrokerError(c, _, _) => Some(c)
+        _                           => None

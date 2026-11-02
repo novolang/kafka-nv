@@ -9,11 +9,11 @@ is the wire protocol on its own and performs no input or output, and on
 `std.net`. The protocol is described in the
 [Kafka protocol guide](https://kafka.apache.org/protocol.html).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
+0.1.0 fills in the interface 0.0.1 declared: the producer batches and
+flushes, the consumer fetches and commits, the admin reads answer, and
+the connection carries the handshake and the two caches. The three
+administrative writes still refuse by name — see "What this release
+cannot do" — because kafka-codec-nv does not encode their requests.
 
 ## What a Kafka client has to do
 
@@ -112,10 +112,11 @@ fn main() [io, net, time]
                                 Ok(f)  => println("${list.len(f.results)} partitions written")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: kafka-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The suites run
+against a fake broker on the loopback interface, so no cluster is
+needed: `kafka_client_edge_tests` answers recorded replies for the
+handshake, a metadata read, a fetch, a commit and a group's stored
+offsets, and the five interface suites assert the shape a caller sees.
 
 ## What the package contains
 
@@ -230,7 +231,7 @@ it is measuring; `kafkaadmin.group_lag` does not.
 
 Three administrative writes are declared and answer
 `KclientNotSupported` naming the API key they need, because
-kafka-codec-nv 0.0.1 does not encode it. They are declared rather than
+kafka-codec-nv 0.1.0 does not encode it. They are declared rather than
 omitted so that the shape does not change when the codec grows the key.
 
 | Function | Needs |
@@ -250,7 +251,7 @@ not hard-code this list a second time.
   arm carries its configuration and is used from the first byte. It is a
   later release.
 - **SASL.** `SaslHandshake` and `SaslAuthenticate` are not encoded by
-  kafka-codec-nv 0.0.1, so a broker that requires authentication cannot
+  kafka-codec-nv 0.1.0, so a broker that requires authentication cannot
   be connected to. Kafka's SASL exchange is a pair of ordinary requests,
   so it is a later release of that package and then of this one.
 - **Transactions.** The transactional request set is not encoded, so
@@ -296,8 +297,9 @@ not hard-code this list a second time.
 
 ## Tests
 
-The suites are written against the signatures and are red until the
-bodies land. `kafkaconn_tests` asserts the defaults, the refusals in
+The suites run without a cluster: everything that needs a broker is
+answered by this package's own fake one, over a loopback socket.
+`kafkaconn_tests` asserts the defaults, the refusals in
 `check_options` and the cluster snapshot's lookups.
 `kafkaproducer_tests` asserts that `send` buffers, that the partitioner
 and the ceilings answer without a broker, and that idempotence refuses
@@ -308,23 +310,23 @@ assignment computation with no coordinator.
 `kafkaclientcover_tests` asserts the failure taxonomy and that the three
 administrative writes refuse by name.
 
-Everything that needs a broker is exercised against a port nothing is
-listening on, which reaches each function's refusal path. The
-implementation's own gate has to be a real Kafka: a single-broker
-container for the produce and fetch paths, and a three-broker one for
-leader movement and rebalances, which are the two behaviours a single
-broker cannot show.
+`kafka_impl_tests` sits between the two: the arithmetic, the state
+machines and the encodings, asserted against values worked out by hand
+— the partitioner's modulo, the two assignors' leftover partitions, the
+next-offset arithmetic, the linger and the batch ceilings, and the
+cluster snapshot's answers — with no broker and no reply.
 
-## Implementation status
-
-| Module | Status |
-| --- | --- |
-| `kafkaclienterror` | Declared. Every body is a `todo()`. |
-| `kafkaconn` | Declared. Every body is a `todo()`. |
-| `kafkaproducer` | Declared. Every body is a `todo()`. |
-| `kafkaconsumer` | Declared. Every body is a `todo()`. |
-| `kafkagroup` | Declared. Every body is a `todo()`. |
-| `kafkaadmin` | Declared. Every body is a `todo()`. Three functions will answer a refusal even once implemented — see "What this release cannot do". |
+`kafka_client_edge_tests` is the one suite that speaks to a socket, and
+its fake broker is this package's own bytes: a listener, a connection,
+and the exact replies a real broker would send. Its producer cases pin
+both halves of the flush: an answered produce reports the offset the
+broker named, and a produce nobody answers is a fault with the batch
+left pending, never a "written" this client made up. What it cannot reach is
+a cluster's behaviour rather than a client's — leader movement, a
+rebalance between two members, a broker restart mid-batch. That gate is
+a real Kafka: a single-broker container for the produce and fetch
+paths, and a three-broker one for leader movement and rebalances, which
+are the two behaviours a single broker cannot show.
 
 ## Licence
 

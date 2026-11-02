@@ -1,9 +1,6 @@
 // kafkaconsumer_tests.nv — the API suite for the fetch loop, the
 // position, and the two decisions a consumer cannot avoid.
 //
-// RED ON PURPOSE: every assertion reaches `not implemented:
-// kafka-nv.kafkaconsumer.<fn>`.
-//
 // What is asserted is that neither decision has been made on the
 // program's behalf: the reset policy refuses by default rather than
 // guessing, and automatic commit is off rather than quietly choosing
@@ -12,8 +9,10 @@
 // refusal against a port nothing is listening on.
 
 use std.test
+use std.net
 use kafkaconn
 use kafkaconsumer
+use kafkagroup
 use kafkarecords
 
 @test
@@ -179,3 +178,160 @@ fn test_the_three_seeks_that_need_a_broker_are_named_apart_from_the_one_that_doe
             match kafkaconsumer.close(k)
                 Some(_) => test.assert(true)
                 None    => test.assert(true)
+
+// ── a consumer over a live connection, and no request made ───────────
+
+// What a consumer answers between the requests of a poll: where it is,
+// what it will read next, what it refuses before a group was joined,
+// and what a closed one refuses.
+//
+// The connection is real and the listener behind it answers nothing,
+// deliberately — no call here sends a byte.  What a consumer that HAS
+// joined answers is the edge suite's, where the broker at the other end
+// is a coordinator.
+@test
+fn test_a_consumer_answers_where_it_is_between_the_requests_of_a_poll() [io, net, time]
+    let Some(server) = net.listen_on("127.0.0.1", 0) else core.panic.panic("kafkaconsumer_tests: no loopback listener")
+    let port = net.local_port(server)
+    let Ok(c) = kafkaconn.connect(kafkaconn.default_options("kafka-nv consumer suite"),
+                                  kafkaconn.address("127.0.0.1", port)) else
+        core.panic.panic("kafkaconsumer_tests: the client would not connect")
+    let Some((_peer, _)) = net.accept(server) else core.panic.panic("kafkaconsumer_tests: the connection was not accepted")
+
+    let stand = kafkaconsumer.consumer(c, kafkaconn.empty_cluster(),
+                                       kafkaconsumer.standalone_config(["orders"]))
+    let grouped = kafkaconsumer.consumer(c, kafkaconn.empty_cluster(),
+                                         kafkaconsumer.default_config("indexers", ["orders"]))
+
+    test.case("both of the remaining reset names are read back")
+    match kafkaconsumer.reset_named("latest")
+        Some(_) => test.assert(true)
+        None    => test.fail("`latest` is what auto.offset.reset takes")
+    match kafkaconsumer.reset_named("none")
+        Some(_) => test.assert(true)
+        None    => test.fail("`none` is this package's own name for refusing")
+
+    test.case("a consumer holds nothing before it subscribes")
+    test.assert(list.len(kafkaconsumer.positions(grouped)) == 0)
+    test.assert(list.len(kafkaconsumer.assignment(grouped)) == 0)
+
+    test.case("and a partition nothing was fetched from has no position and no lag")
+    match kafkaconsumer.position_of(grouped, "orders", 9)
+        Some(_) => test.fail("nothing has been assigned")
+        None    => test.assert(true)
+    match kafkaconsumer.lag_of(grouped, "orders", 9)
+        Some(_) => test.fail("lag needs a watermark, which arrives with records")
+        None    => test.assert(true)
+
+    test.case("a seek is memory and costs no request")
+    let moved = kafkaconsumer.seek(grouped, "orders", 0, 41)
+    test.assert(list.len(kafkaconsumer.positions(moved)) == 1)
+    match kafkaconsumer.position_of(moved, "orders", 0)
+        Some(at) => test.assert_eq(at, 41)
+        None     => test.fail("it was just set")
+    // No fetch has happened, so there is no watermark and no lag to
+    // answer rather than a lag of zero.
+    match kafkaconsumer.lag_of(moved, "orders", 0)
+        Some(_) => test.fail("nothing has been fetched from there")
+        None    => test.assert(true)
+    // Seeking the same partition again replaces the position rather
+    // than listing the partition twice.
+    let again = kafkaconsumer.seek(moved, "orders", 0, 12)
+    test.assert(list.len(kafkaconsumer.positions(again)) == 1)
+    test.assert(list.get(kafkaconsumer.positions(again), 0).next_offset == 12)
+
+    test.case("once a watermark has arrived the lag is the difference")
+    let ahead = Kconsumer { conn: c, cluster: kafkaconn.empty_cluster(),
+                            config: kafkaconsumer.default_config("indexers", ["orders"]),
+                            membership: kafkagroup.membership("indexers"),
+                            positions: [KconsumerPosition { topic: "orders", partition: 0,
+                                                            next_offset: 41, high_watermark: 50,
+                                                            leader_epoch: 3 }],
+                            last_commit_millis: 0, last_heartbeat_millis: 0, closed: false }
+    match kafkaconsumer.lag_of(ahead, "orders", 0)
+        Some(n) => test.assert_eq(n, 9)
+        None    => test.fail("the watermark was in the position")
+
+    test.case("a heartbeat is due for a member that joined and is not closed")
+    let seated = KgroupMembership { group_id: "indexers", member_id: "member-1", instance_id: "",
+                                    generation_id: 4, leader_id: "member-1", is_leader: true,
+                                    protocol_name: "range", state: kafkagroup.KgroupStable }
+    let billed = Kconsumer { conn: c, cluster: kafkaconn.empty_cluster(),
+                             config: kafkaconsumer.default_config("indexers", ["orders"]),
+                             membership: seated, positions: [], last_commit_millis: 0,
+                             last_heartbeat_millis: 0, closed: false }
+    test.assert(kafkaconsumer.heartbeat_due(billed))
+    // A session timeout shorter than three milliseconds still beats:
+    // the interval floors at one rather than at zero.
+    let quick = Kconsumer { conn: c, cluster: kafkaconn.empty_cluster(),
+                            config: kafkaconsumer.with_group_timeouts(
+                                        kafkaconsumer.default_config("indexers", ["orders"]),
+                                        2, 10),
+                            membership: seated, positions: [], last_commit_millis: 0,
+                            last_heartbeat_millis: 0, closed: false }
+    test.assert(kafkaconsumer.heartbeat_due(quick))
+
+    test.case("a member that has not joined holds no assignment")
+    test.assert(list.len(kafkaconsumer.assignment(grouped)) == 0)
+
+    test.case("committing without a group is refused, and committing nothing is no request")
+    match kafkaconsumer.commit_positions(stand, [])
+        Ok(_)  => test.fail("there is nowhere to put an offset")
+        Err(_) => test.assert(true)
+    match kafkaconsumer.commit_positions(grouped, [])
+        Ok(_)  => test.assert(true)
+        Err(_) => test.fail("nothing to commit is not a failure")
+    match kafkaconsumer.committed(stand)
+        Ok(_)  => test.fail("a consumer with no group has committed nothing")
+        Err(_) => test.assert(true)
+
+    test.case("a closed consumer refuses all three of the calls that would request")
+    let shut = Kconsumer { conn: c, cluster: kafkaconn.empty_cluster(),
+                           config: kafkaconsumer.default_config("indexers", ["orders"]),
+                           membership: seated, positions: [], last_commit_millis: 0,
+                           last_heartbeat_millis: 0, closed: true }
+    match kafkaconsumer.subscribe(shut)
+        Ok(_)  => test.fail("a closed consumer cannot join")
+        Err(_) => test.assert(true)
+    match kafkaconsumer.poll(shut)
+        Ok(_)  => test.fail("a closed consumer cannot fetch")
+        Err(_) => test.assert(true)
+    match kafkaconsumer.commit(shut)
+        Ok(_)  => test.fail("a closed consumer cannot commit")
+        Err(_) => test.assert(true)
+
+    test.case("a consumer with no group joins nothing, and answers itself")
+    // No request is made: there is no group to be coordinated, and a
+    // `FindCoordinator` for the empty group id would be a question
+    // about a group this consumer is not in.
+    match kafkaconsumer.subscribe(stand)
+        Ok(none) => test.assert(list.len(kafkaconsumer.assignment(none)) == 0)
+        Err(_)   => test.fail("no group is nothing to join, not a fault")
+
+    test.case("a position of -1 is not a commit, and asks nobody")
+    // `-1` is "no position yet" and not offset minus one: committing
+    // it would tell the group to resume before the log begins.
+    let unwritten = [KconsumerPosition { topic: "orders", partition: 0, next_offset: -1,
+                                         high_watermark: -1, leader_epoch: -1 }]
+    match kafkaconsumer.commit_positions(grouped, unwritten)
+        Ok(_)  => test.assert(true)
+        Err(_) => test.fail("a position of -1 is not a write")
+
+    test.case("a seek with nowhere to ask is a refresh, not an unchanged position")
+    let nowhere = kafkaconsumer.seek(
+                      kafkaconsumer.consumer(c, kafkaconn.empty_cluster(),
+                                             kafkaconsumer.standalone_config(["orders"])),
+                      "orders", 0, 0)
+    match kafkaconsumer.seek_to_end(nowhere)
+        Ok(_)  => test.fail("the snapshot names no leader for that partition")
+        Err(_) => test.assert(true)
+
+    test.case("a snapshot is replaced without touching the broker")
+    test.assert(list.len(kafkaconsumer.positions(
+        kafkaconsumer.with_cluster(ahead, kafkaconn.empty_cluster()))) == 1)
+
+    test.case("and closing is the socket and nothing else")
+    match kafkaconsumer.close(grouped)
+        Some(_) => test.assert(true)
+        None    => test.assert(true)
+    net.close(server)

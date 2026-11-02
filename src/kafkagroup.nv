@@ -1,8 +1,6 @@
 // kafkagroup.nv — consumer group membership as a state machine, and
 // the two encodings the members agree on between themselves.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // ALMOST ALL OF THIS IS `[]`, AND THAT IS THE POINT.  Group membership
 // is where a Kafka client is hardest to get right and hardest to test:
 // generations, member ids, a leader elected by the coordinator, a
@@ -11,9 +9,10 @@
 // which state the membership is in, how an error code moves it, how
 // the leader computes an assignment, and how a subscription and an
 // assignment are encoded — all of it is a pure function of values, so
-// all of it is testable without a cluster.  Four functions here
-// declare `[net, time]`, and they are the four that hand the state to
-// a coordinator and take its answer back.
+// all of it is testable without a cluster.  Five functions here
+// declare `[net, time]`: four hand the state to a coordinator and take
+// its answer back, and the fifth, `fetch_offsets`, reads the offsets
+// the group has stored.
 //
 // THE COORDINATOR ELECTS A LEADER AND THE LEADER DOES THE WORK.  A
 // `JoinGroup` reply tells every member the group's generation and who
@@ -56,6 +55,353 @@
 use kafkaclienterror
 use kafkaconn
 use kafkaerror
+use kafkaprim
+use kafkareq
+use kafkaresp
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// The `ConsumerProtocol` version this module writes and reads.
+//
+// Zero is the version the `range` and `roundrobin` assignors use.  The
+// sticky assignor writes a version of its own with an extra section
+// this release does not implement, which is the second reason a group
+// that settled on `sticky` is one this client cannot join.
+fn protocol_version() -> Int
+    0
+
+// The smaller of two numbers.
+fn smaller(a: Int, b: Int) -> Int
+    if a < b
+        return a
+    b
+
+// The one extra partition the first `extra` members of a topic get.
+//
+// `range` gives the partitions left over after the even split to the
+// lowest member ids, which is what Kafka's own `RangeAssignor` does
+// and therefore what a group with a Java member in it expects.
+fn extra_share(index: Int, extra: Int) -> Int
+    if index < extra
+        return 1
+    0
+
+// The same membership in another state.
+fn with_state(m: KgroupMembership, s: KgroupState) -> KgroupMembership
+    KgroupMembership { group_id: m.group_id, member_id: m.member_id,
+                       instance_id: m.instance_id, generation_id: m.generation_id,
+                       leader_id: m.leader_id, is_leader: m.is_leader,
+                       protocol_name: m.protocol_name, state: s }
+
+// A string in the classic spelling this format uses: an `int16` length
+// and the UTF-8 bytes.
+//
+// Written out rather than taken from `kafkaprim.write_str`, which
+// answers a `Result` for a string an `int16` cannot measure.  A topic
+// name is capped at 249 bytes by the broker, so the length this can
+// lose is one no subscription can hold.
+fn encoded_str(s: Str) -> Bytes
+    bytes.concat([bytes.u16_be(str.len(s)), bytes.from_str(s)])
+
+// A `nullable bytes` field: an `int32` length and the bytes.
+fn encoded_bytes(b: Bytes) -> Bytes
+    bytes.concat([bytes.u32_be(bytes.len(b)), b])
+
+// An array of strings: an `int32` count and the strings.
+fn encoded_str_array(xs: [Str]) -> Bytes
+    var parts: [Bytes] = [bytes.u32_be(list.len(xs))]
+    parts = list.append(parts, xs |> list.map(x => encoded_str(x)))
+    bytes.concat(parts)
+
+// Every topic any partition in the list names, in name order.
+//
+// Sorted, and that is load-bearing: two members computing the same
+// assignment from the same reply must iterate identically, and the
+// order a coordinator happened to list partitions in is not a promise.
+fn topic_names_sorted(partitions: [KgroupTopicPartition]) -> [Str]
+    var names: [Str] = []
+    for p in partitions
+        if not list.contains(names, p.topic)
+            names = list.push(names, p.topic)
+    list.sort_by(list.clone(names), n => n)
+
+// One topic's partition indexes, ascending.
+fn partition_indexes_sorted(partitions: [KgroupTopicPartition], topic: Str) -> [Int]
+    var idxs: [Int] = []
+    for p in partitions
+        if p.topic == topic
+            idxs = list.push(idxs, p.partition)
+    list.sort_by(list.clone(idxs), i => i)
+
+// The members that subscribed to a topic, in member-id order.
+fn subscribers_of(members: [KgroupMember], topic: Str) -> [KgroupMember]
+    var out: [KgroupMember] = []
+    for m in members
+        if list.contains(m.subscription.topics, topic)
+            out = list.push(out, m)
+    list.sort_by(list.clone(out), m => m.member_id)
+
+// Turn what an assignor decided into the answer.
+//
+// `owners` and `given` are parallel: the partition at index i went to
+// `owners[i]`.  Both assignors produce those two lists and this is the
+// one place that turns them into entries, which is what keeps "every
+// member gets an entry, including one whose share is empty" true of
+// both of them.
+fn assignments_from(members: [KgroupMember], owners: [Str],
+                    given: [KgroupTopicPartition]) -> [KgroupMemberAssignment]
+    var out: [KgroupMemberAssignment] = []
+    for m in members
+        var entries: [KgroupAssigned] = []
+        for topic in topic_names_sorted(given)
+            var parts: [Int] = []
+            for i in 0..list.len(given)
+                if list.get(owners, i) == m.member_id
+                    let tp = list.get(given, i)
+                    if tp.topic == topic
+                        parts = list.push(parts, tp.partition)
+            if list.len(parts) > 0
+                entries = list.push(entries, KgroupAssigned { topic: topic, partitions: parts })
+        out = list.push(out, KgroupMemberAssignment { member_id: m.member_id,
+                                                      assignment: KgroupAssignment {
+                                                          entries: entries,
+                                                          user_data: bytes.zeros(0) } })
+    out
+
+// Kafka's `RangeAssignor`: each topic's partitions sorted, then cut
+// into contiguous runs, one run per member subscribed to that topic.
+fn assign_range(members: [KgroupMember],
+                partitions: [KgroupTopicPartition]) -> [KgroupMemberAssignment]
+    var owners: [Str] = []
+    var given: [KgroupTopicPartition] = []
+    for topic in topic_names_sorted(partitions)
+        let subs = subscribers_of(members, topic)
+        if list.len(subs) > 0
+            let idxs = partition_indexes_sorted(partitions, topic)
+            let count = list.len(idxs)
+            let per = count / list.len(subs)
+            let extra = count % list.len(subs)
+            for j in 0..list.len(subs)
+                let start = j * per + smaller(j, extra)
+                let share = per + extra_share(j, extra)
+                var i = 0
+                while i < share
+                    let who = list.get(subs, j)
+                    owners = list.push(owners, who.member_id)
+                    given = list.push(given, KgroupTopicPartition { topic: topic,
+                                                                    partition: list.get(idxs, start + i) })
+                    i = i + 1
+    assignments_from(members, owners, given)
+
+// Kafka's `RoundRobinAssignor`: every partition of every topic in
+// topic-then-partition order, dealt to the next member subscribed to
+// that topic.
+//
+// A partition whose topic nobody subscribed to is left unassigned
+// rather than handed to a member that did not ask for it.
+fn assign_roundrobin(members: [KgroupMember],
+                     partitions: [KgroupTopicPartition]) -> [KgroupMemberAssignment]
+    var owners: [Str] = []
+    var given: [KgroupTopicPartition] = []
+    let n = list.len(members)
+    if n > 0
+        var cursor = 0
+        for topic in topic_names_sorted(partitions)
+            for idx in partition_indexes_sorted(partitions, topic)
+                var lap = 0
+                var placed = false
+                while lap < n and not placed
+                    let who = list.get(members, (cursor + lap) % n)
+                    if list.contains(who.subscription.topics, topic)
+                        owners = list.push(owners, who.member_id)
+                        given = list.push(given, KgroupTopicPartition { topic: topic,
+                                                                        partition: idx })
+                        cursor = cursor + lap + 1
+                        placed = true
+                    else
+                        lap = lap + 1
+    assignments_from(members, owners, given)
+
+// A `ConsumerProtocolSubscription`, read.
+//
+// The version field comes first and is the format's own discriminator:
+// a blob written by a version this release does not read is refused
+// rather than decoded as a shorter one.
+fn read_subscription(c: kafkaprim.KafkaCursor) -> Result<KgroupSubscription, kafkaerror.KafkaFault>
+    let v = kafkaprim.read_int16(c)!
+    if v.value != protocol_version()
+        return Err(kafkaerror.KafkaBadMagic(v.value))
+    let n = kafkaprim.read_array_len(v.cursor)!
+    var cur = n.cursor
+    var topics: [Str] = []
+    var t = 0
+    while t < n.count
+        let s = kafkaprim.read_required_str(cur, "ConsumerProtocolSubscription topic")!
+        topics = list.push(topics, s.value)
+        cur = s.cursor
+        t = t + 1
+    let user = kafkaprim.read_bytes(cur)!
+    Ok(KgroupSubscription { topics: topics, user_data: user.value })
+
+// A `ConsumerProtocolAssignment`, read.
+fn read_assignment(c: kafkaprim.KafkaCursor) -> Result<KgroupAssignment, kafkaerror.KafkaFault>
+    let v = kafkaprim.read_int16(c)!
+    if v.value != protocol_version()
+        return Err(kafkaerror.KafkaBadMagic(v.value))
+    let n = kafkaprim.read_array_len(v.cursor)!
+    var cur = n.cursor
+    var entries: [KgroupAssigned] = []
+    var t = 0
+    while t < n.count
+        let name = kafkaprim.read_required_str(cur, "ConsumerProtocolAssignment topic")!
+        let pn = kafkaprim.read_array_len(name.cursor)!
+        var pcur = pn.cursor
+        var parts: [Int] = []
+        var i = 0
+        while i < pn.count
+            let idx = kafkaprim.read_int32(pcur)!
+            parts = list.push(parts, idx.value)
+            pcur = idx.cursor
+            i = i + 1
+        entries = list.push(entries, KgroupAssigned { topic: name.value, partitions: parts })
+        cur = pcur
+        t = t + 1
+    let user = kafkaprim.read_bytes(cur)!
+    Ok(KgroupAssignment { entries: entries, user_data: user.value })
+
+// One `JoinGroup` reply, as this module's answer to a join.
+fn join_reply_of(outcome: kafkaconn.KconnReply,
+                 group_id: Str) -> Result<kafkaresp.KafkaJoinGroupResponse, kafkaclienterror.KclientFault>
+    let response = outcome.response
+    match response
+        kafkaresp.KafkaJoinGroupResp(v) => Ok(v)
+        // cov: skip — the `_` arm of a match over the response enum, which has to be
+        // complete: the codec picks the response by the api key the correlation id
+        // was sent under, so a JoinGroup request cannot decode as another api's answer.
+        _                               => Err(kafkaclienterror.KclientBadConfig("join",
+                 "a JoinGroup request for ${group_id} was answered with something else"))
+
+// A member's instance id as a reply carries it, empty when null.
+fn instance_of(one: kafkaresp.KafkaJoinGroupMember) -> Str
+    if one.group_instance_id_is_null
+        return ""
+    one.group_instance_id
+
+// The membership a `JoinGroup` reply leaves this member in.
+//
+// The members list is decoded only when this member is the leader,
+// because the coordinator populates it for nobody else — so the
+// decoding is what makes the leadership real rather than a flag.
+fn joined_from(c: kafkaconn.Kconn, m: KgroupMembership, v: kafkaresp.KafkaJoinGroupResponse,
+               protocol_name: Str) -> Result<KgroupJoined, kafkaclienterror.KclientFault>
+    if v.error_code != kafkaerror.KafkaErrNone
+        return Err(kafkaclienterror.KclientBrokerError(v.error_code, m.group_id, -1))
+    let leader = v.leader == v.member_id
+    var members: [KgroupMember] = []
+    if leader
+        for one in v.members
+            let s = decode_subscription(one.metadata)!
+            members = list.push(members, KgroupMember { member_id: one.member_id,
+                                                        instance_id: instance_of(one),
+                                                        subscription: s })
+    var chosen = v.protocol_name
+    if str.is_empty(chosen)
+        chosen = protocol_name
+    let membership = KgroupMembership { group_id: m.group_id, member_id: v.member_id,
+                                        instance_id: m.instance_id, generation_id: v.generation_id,
+                                        leader_id: v.leader, is_leader: leader,
+                                        protocol_name: chosen, state: KgroupSyncing }
+    Ok(KgroupJoined { conn: c, membership: membership, members: members })
+
+// What a `SyncGroup` reply leaves this member with.
+//
+// The assignment is decoded rather than handed back as bytes: a member
+// that took an unreadable assignment as "no partitions" would sit
+// idle in a group that thinks it is working.
+fn synced_from(c: kafkaconn.Kconn, m: KgroupMembership,
+               v: kafkaresp.KafkaSyncGroupResponse) -> Result<KgroupSynced, kafkaclienterror.KclientFault>
+    if v.error_code != kafkaerror.KafkaErrNone
+        return Err(kafkaclienterror.KclientBrokerError(v.error_code, m.group_id, -1))
+    let a = decode_assignment(v.assignment)!
+    Ok(KgroupSynced { conn: c, membership: with_state(m, KgroupStable), assignment: a })
+
+// What a `Heartbeat` reply leaves this member with.
+fn beat_from(c: kafkaconn.Kconn, m: KgroupMembership,
+             v: kafkaresp.KafkaHeartbeatResponse) -> Result<KgroupBeat, kafkaclienterror.KclientFault>
+    let must = v.error_code == kafkaerror.KafkaErrRebalanceInProgress
+    if v.error_code != kafkaerror.KafkaErrNone and not must
+        return Err(kafkaclienterror.KclientBrokerError(v.error_code, m.group_id, -1))
+    var membership = m
+    if must
+        membership = on_error(m, v.error_code)
+    Ok(KgroupBeat { conn: c, membership: membership, must_rejoin: must })
+
+// The leader's assignments as the `SyncGroup` body carries them.
+fn wire_assignments(assignments: [KgroupMemberAssignment]) -> [kafkareq.KafkaSyncGroupAssignment]
+    var out: [kafkareq.KafkaSyncGroupAssignment] = []
+    for a in assignments
+        // Unqualified, because a qualified struct literal is a parse
+        // error on novo 0.20.2 — see the CHANGELOG's Known section.
+        out = list.push(out, KafkaSyncGroupAssignment { member_id: a.member_id,
+                                                        assignment: encode_assignment(a.assignment) })
+    out
+
+// Offsets grouped by topic, which is the shape an `OffsetCommit` body
+// is written in.
+fn commit_topics(offsets: [KgroupOffset]) -> [kafkareq.KafkaOffsetCommitTopic]
+    var names: [Str] = []
+    for o in offsets
+        if not list.contains(names, o.topic)
+            names = list.push(names, o.topic)
+    var out: [kafkareq.KafkaOffsetCommitTopic] = []
+    for name in names
+        var parts: [kafkareq.KafkaOffsetCommitPartition] = []
+        for o in offsets
+            if o.topic == name
+                parts = list.push(parts, KafkaOffsetCommitPartition {
+                    index: o.partition, committed_offset: o.next_offset,
+                    committed_leader_epoch: o.leader_epoch, metadata: o.metadata,
+                    metadata_is_null: false })
+        out = list.push(out, KafkaOffsetCommitTopic { name: name, partitions: parts })
+    out
+
+// An `OffsetCommit` reply, as this module's answer.
+//
+// EVERY PER-PARTITION CODE IS CHECKED, because the one that matters
+// here is the one a caller cannot see coming: a commit carrying a
+// generation the group has moved past is `ILLEGAL_GENERATION`, and a
+// client that discarded it would let an evicted member believe it had
+// overwritten the position of whoever took its partitions.
+fn committed_from(c: kafkaconn.Kconn, offsets: [KgroupOffset],
+                  v: kafkaresp.KafkaOffsetCommitResponse) -> Result<KgroupOffsets, kafkaclienterror.KclientFault>
+    for t in v.topics
+        for p in t.partitions
+            if p.error_code != kafkaerror.KafkaErrNone
+                return Err(kafkaclienterror.KclientBrokerError(p.error_code, t.name, p.index))
+    Ok(KgroupOffsets { conn: c, offsets: list.clone(offsets) })
+
+// An `OffsetFetch` reply, as this module's answer.
+//
+// The group id goes in the `topic` slot of a top-level code because
+// the group is what such a code is about, and a `partition` of -1 is
+// that variant's own way of saying the code was not about a partition.
+fn fetched_from(c: kafkaconn.Kconn, group_id: Str, wanted: [Str],
+                v: kafkaresp.KafkaOffsetFetchResponse) -> Result<KgroupOffsets, kafkaclienterror.KclientFault>
+    if v.error_code != kafkaerror.KafkaErrNone
+        return Err(kafkaclienterror.KclientBrokerError(v.error_code, group_id, -1))
+    var out: [KgroupOffset] = []
+    for t in v.topics
+        if list.len(wanted) == 0 or list.contains(wanted, t.name)
+            for p in t.partitions
+                if p.error_code != kafkaerror.KafkaErrNone
+                    return Err(kafkaclienterror.KclientBrokerError(p.error_code, t.name, p.index))
+                out = list.push(out, KgroupOffset { topic: t.name, partition: p.index,
+                                                    next_offset: p.committed_offset,
+                                                    leader_epoch: p.committed_leader_epoch,
+                                                    metadata: p.metadata })
+    Ok(KgroupOffsets { conn: c, offsets: out })
+
+// ── the state machine, all of it pure ────────────────────────────────
 
 // Where a member is in the join-sync-heartbeat cycle.
 //
@@ -207,8 +553,6 @@ pub struct KgroupOffsets
     conn: kafkaconn.Kconn
     offsets: [KgroupOffset]
 
-// ── the state machine, all of it pure ────────────────────────────────
-
 // A membership that has not joined anything yet.
 //
 // ```novo
@@ -219,7 +563,9 @@ pub struct KgroupOffsets
 //     println("${m.generation_id}")                      // -1
 // ```
 pub fn membership(group_id: Str) -> KgroupMembership
-    todo("kafka-nv.kafkagroup.membership")
+    KgroupMembership { group_id: group_id, member_id: "", instance_id: "", generation_id: -1,
+                       leader_id: "", is_leader: false, protocol_name: "",
+                       state: KgroupUnjoined }
 
 // The same membership as a static member (KIP-345).
 //
@@ -235,11 +581,13 @@ pub fn membership(group_id: Str) -> KgroupMembership
 //     println(kafkagroup.with_instance_id(kafkagroup.membership("indexers"), "pod-3").instance_id)
 // ```
 pub fn with_instance_id(m: KgroupMembership, instance_id: Str) -> KgroupMembership
-    todo("kafka-nv.kafkagroup.with_instance_id")
+    KgroupMembership { group_id: m.group_id, member_id: m.member_id, instance_id: instance_id,
+                       generation_id: m.generation_id, leader_id: m.leader_id,
+                       is_leader: m.is_leader, protocol_name: m.protocol_name, state: m.state }
 
 // Which state a membership is in.
 pub fn state_of(m: KgroupMembership) -> KgroupState
-    todo("kafka-nv.kafkagroup.state_of")
+    m.state
 
 // Whether the member holds an assignment and may fetch.
 //
@@ -252,7 +600,7 @@ pub fn state_of(m: KgroupMembership) -> KgroupState
 //     println("${kafkagroup.is_stable(kafkagroup.membership("indexers"))}")   // false
 // ```
 pub fn is_stable(m: KgroupMembership) -> Bool
-    todo("kafka-nv.kafkagroup.is_stable")
+    m.state == KgroupStable
 
 // Move the membership on, given an error code from a coordinator.
 //
@@ -276,7 +624,28 @@ pub fn is_stable(m: KgroupMembership) -> Bool
 //         _                 => println("carry on")
 // ```
 pub fn on_error(m: KgroupMembership, code: kafkaerror.KafkaErrorCode) -> KgroupMembership
-    todo("kafka-nv.kafkagroup.on_error")
+    match code
+        // The id itself arrives in the reply, and `join` is what
+        // writes it into the membership; here the member is only back
+        // to waiting for a `JoinGroup` to answer.
+        KafkaErrMemberIdRequired    => with_state(m, KgroupJoining)
+        // The member is still in the group and must rejoin before it
+        // does anything else.  A commit in the old generation is
+        // exactly what the coordinator will refuse.
+        KafkaErrRebalanceInProgress => with_state(m, KgroupRebalancing)
+        KafkaErrIllegalGeneration   => with_state(m, KgroupRebalancing)
+        // The coordinator has forgotten this member, so everything the
+        // last generation said about it is void and it starts again
+        // with an empty id.  The instance id survives: a static member
+        // is still the same program.
+        KafkaErrUnknownMemberId     =>
+            KgroupMembership { group_id: m.group_id, member_id: "", instance_id: m.instance_id,
+                               generation_id: -1, leader_id: "", is_leader: false,
+                               protocol_name: "", state: KgroupUnjoined }
+        // Terminal, and it stays terminal: there are two of this
+        // program and this one must stop rather than rejoin.
+        KafkaErrFencedInstanceId    => with_state(m, KgroupFenced)
+        _                           => m
 
 // Whether an error code from a coordinator is a transition rather than
 // a failure.
@@ -285,7 +654,15 @@ pub fn on_error(m: KgroupMembership, code: kafkaerror.KafkaErrorCode) -> KgroupM
 // them to its caller as "an error from Kafka" has turned the ordinary
 // operation of a consumer group into an application-visible fault.
 pub fn is_membership_event(code: kafkaerror.KafkaErrorCode) -> Bool
-    todo("kafka-nv.kafkagroup.is_membership_event")
+    match code
+        // The four that leave the member in the group, waiting for or
+        // taking part in the next round.  A fencing is not among
+        // them: it is terminal, and the program must hear about it.
+        KafkaErrMemberIdRequired    => true
+        KafkaErrRebalanceInProgress => true
+        KafkaErrIllegalGeneration   => true
+        KafkaErrUnknownMemberId     => true
+        _                           => false
 
 // Forget the assignment and go back to `KgroupUnjoined`.
 //
@@ -293,7 +670,7 @@ pub fn is_membership_event(code: kafkaerror.KafkaErrorCode) -> Bool
 // generation is still valid, but nothing about it can be confirmed
 // until a rejoin.
 pub fn reset_membership(m: KgroupMembership) -> KgroupMembership
-    todo("kafka-nv.kafkagroup.reset_membership")
+    with_state(m, KgroupUnjoined)
 
 // ── the assignor, also pure ──────────────────────────────────────────
 
@@ -307,7 +684,9 @@ pub fn reset_membership(m: KgroupMembership) -> KgroupMembership
 //     println(kafkagroup.assignor_name(KgroupRange))     // range
 // ```
 pub fn assignor_name(a: KgroupAssignor) -> Str
-    todo("kafka-nv.kafkagroup.assignor_name")
+    match a
+        KgroupRange      => "range"
+        KgroupRoundRobin => "roundrobin"
 
 // The assignor a protocol name denotes, or `None`.
 //
@@ -317,7 +696,11 @@ pub fn assignor_name(a: KgroupAssignor) -> Str
 // and the coordinator says so with
 // `KafkaErrInconsistentGroupProtocol`.
 pub fn assignor_named(name: Str) -> ?KgroupAssignor
-    todo("kafka-nv.kafkagroup.assignor_named")
+    if name == "range"
+        return Some(KgroupRange)
+    if name == "roundrobin"
+        return Some(KgroupRoundRobin)
+    None
 
 // Compute who reads what.
 //
@@ -338,7 +721,9 @@ pub fn assignor_named(name: Str) -> ?KgroupAssignor
 // ```
 pub fn assign(a: KgroupAssignor, members: [KgroupMember],
               partitions: [KgroupTopicPartition]) -> [KgroupMemberAssignment]
-    todo("kafka-nv.kafkagroup.assign")
+    match a
+        KgroupRange      => assign_range(members, partitions)
+        KgroupRoundRobin => assign_roundrobin(members, partitions)
 
 // A subscription to some topics.
 //
@@ -349,17 +734,21 @@ pub fn assign(a: KgroupAssignor, members: [KgroupMember],
 //     println("${list.len(kafkagroup.subscription(["orders"]).topics)}")
 // ```
 pub fn subscription(topics: [Str]) -> KgroupSubscription
-    todo("kafka-nv.kafkagroup.subscription")
+    KgroupSubscription { topics: list.clone(topics), user_data: bytes.zeros(0) }
 
 // An empty assignment.
 pub fn empty_assignment() -> KgroupAssignment
-    todo("kafka-nv.kafkagroup.empty_assignment")
+    KgroupAssignment { entries: [], user_data: bytes.zeros(0) }
 
 // Every topic and partition an assignment covers, flattened.
 //
 // What a consumer turns into its fetch list.
 pub fn assigned_partitions(a: KgroupAssignment) -> [KgroupTopicPartition]
-    todo("kafka-nv.kafkagroup.assigned_partitions")
+    var out: [KgroupTopicPartition] = []
+    for e in a.entries
+        out = list.append(out, e.partitions
+            |> list.map(p => KgroupTopicPartition { topic: e.topic, partition: p }))
+    out
 
 // ── the members' own encodings ───────────────────────────────────────
 
@@ -376,26 +765,44 @@ pub fn assigned_partitions(a: KgroupAssignment) -> [KgroupTopicPartition]
 //     println("${bytes.len(kafkagroup.encode_subscription(kafkagroup.subscription(["orders"])))}")
 // ```
 pub fn encode_subscription(s: KgroupSubscription) -> Bytes
-    todo("kafka-nv.kafkagroup.encode_subscription")
+    var parts: [Bytes] = []
+    parts = list.push(parts, bytes.u16_be(protocol_version()))
+    parts = list.push(parts, encoded_str_array(s.topics))
+    parts = list.push(parts, encoded_bytes(s.user_data))
+    bytes.concat(parts)
 
 // Decode a `ConsumerProtocolSubscription`.
 //
 // What the group LEADER calls on every member's metadata before it can
 // assign anything.
 pub fn decode_subscription(b: Bytes) -> Result<KgroupSubscription, kafkaclienterror.KclientFault>
-    todo("kafka-nv.kafkagroup.decode_subscription")
+    let read = read_subscription(kafkaprim.cursor(b, KafkaClassic))
+    match read
+        Ok(s)  => Ok(s)
+        Err(f) => Err(kafkaclienterror.of_codec_fault(f))
 
 // Encode an assignment in the `ConsumerProtocolAssignment` format.
 pub fn encode_assignment(a: KgroupAssignment) -> Bytes
-    todo("kafka-nv.kafkagroup.encode_assignment")
+    var parts: [Bytes] = []
+    parts = list.push(parts, bytes.u16_be(protocol_version()))
+    parts = list.push(parts, bytes.u32_be(list.len(a.entries)))
+    for e in a.entries
+        parts = list.push(parts, encoded_str(e.topic))
+        parts = list.push(parts, bytes.u32_be(list.len(e.partitions)))
+        parts = list.append(parts, e.partitions |> list.map(p => bytes.u32_be(p)))
+    parts = list.push(parts, encoded_bytes(a.user_data))
+    bytes.concat(parts)
 
 // Decode a `ConsumerProtocolAssignment`.
 //
 // What every member calls on what its `SyncGroup` answered.
 pub fn decode_assignment(b: Bytes) -> Result<KgroupAssignment, kafkaclienterror.KclientFault>
-    todo("kafka-nv.kafkagroup.decode_assignment")
+    let read = read_assignment(kafkaprim.cursor(b, KafkaClassic))
+    match read
+        Ok(a)  => Ok(a)
+        Err(f) => Err(kafkaclienterror.of_codec_fault(f))
 
-// ── the four calls that talk to a coordinator ────────────────────────
+// ── the five calls that talk to a coordinator ────────────────────────
 
 // Send `JoinGroup`.
 //
@@ -422,7 +829,27 @@ pub fn decode_assignment(b: Bytes) -> Result<KgroupAssignment, kafkaclienterror.
 pub fn join(c: kafkaconn.Kconn, m: KgroupMembership, s: KgroupSubscription, a: KgroupAssignor,
             session_timeout_ms: Int,
             rebalance_timeout_ms: Int) -> Result<KgroupJoined, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkagroup.join")
+    let offered = KafkaJoinGroupProtocol { name: assignor_name(a),
+                                           metadata: encode_subscription(s) }
+    var request = kafkareq.join_group_request(m.group_id, session_timeout_ms,
+                                              rebalance_timeout_ms, [offered])
+    if not str.is_empty(m.member_id)
+        request = kafkareq.with_member_id(request, m.member_id)
+    if not str.is_empty(m.instance_id)
+        request = kafkareq.with_group_instance_id(request, m.instance_id)
+    let first = kafkaconn.call(c, KafkaJoinGroupReq(request))!
+    let first_reply = join_reply_of(first, m.group_id)!
+    if first_reply.error_code == kafkaerror.KafkaErrMemberIdRequired
+        // THE FIRST HANDSHAKE, AND IT IS NOT A FAILURE.  The
+        // coordinator has just assigned the id this member will use
+        // and expects the same request again carrying it — see the
+        // module comment.
+        let rejoined = kafkareq.with_member_id(request, first_reply.member_id)
+        let second = kafkaconn.call(first.conn, KafkaJoinGroupReq(rejoined))!
+        let second_reply = join_reply_of(second, m.group_id)!
+        joined_from(second.conn, m, second_reply, assignor_name(a))
+    else
+        joined_from(first.conn, m, first_reply, assignor_name(a))
 
 // Send `SyncGroup` and collect this member's assignment.
 //
@@ -432,7 +859,19 @@ pub fn join(c: kafkaconn.Kconn, m: KgroupMembership, s: KgroupSubscription, a: K
 // gets.
 pub fn sync(c: kafkaconn.Kconn, m: KgroupMembership,
             assignments: [KgroupMemberAssignment]) -> Result<KgroupSynced, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkagroup.sync")
+    if list.len(assignments) > 0 and not m.is_leader
+        return Err(kafkaclienterror.KclientBadConfig("assignments",
+                   "must be empty on a member that is not the group leader"))
+    var request = kafkareq.sync_group_request(m.group_id, m.generation_id, m.member_id)
+    if list.len(assignments) > 0
+        request = kafkareq.sync_group_as_leader(m.group_id, m.generation_id, m.member_id,
+                                                wire_assignments(assignments))
+    let outcome = kafkaconn.call(c, KafkaSyncGroupReq(request))!
+    match outcome.response
+        kafkaresp.KafkaSyncGroupResp(v) => synced_from(outcome.conn, m, v)
+        // cov: skip — the same completeness arm, for a SyncGroup reply.
+        _                               => Err(kafkaclienterror.KclientBadConfig("sync",
+                 "a SyncGroup request for ${m.group_id} was answered with something else"))
 
 // Send `Heartbeat`.
 //
@@ -442,7 +881,13 @@ pub fn sync(c: kafkaconn.Kconn, m: KgroupMembership,
 // is evicted and its partitions are given away.
 pub fn heartbeat(c: kafkaconn.Kconn,
                  m: KgroupMembership) -> Result<KgroupBeat, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkagroup.heartbeat")
+    let request = kafkareq.heartbeat_request(m.group_id, m.generation_id, m.member_id)
+    let outcome = kafkaconn.call(c, KafkaHeartbeatReq(request))!
+    match outcome.response
+        kafkaresp.KafkaHeartbeatResp(v) => beat_from(outcome.conn, m, v)
+        // cov: skip — the same completeness arm, for a Heartbeat reply.
+        _                               => Err(kafkaclienterror.KclientBadConfig("heartbeat",
+                 "a Heartbeat request for ${m.group_id} was answered with something else"))
 
 // Commit offsets for the group.
 //
@@ -451,7 +896,14 @@ pub fn heartbeat(c: kafkaconn.Kconn,
 // of whoever took its partitions.
 pub fn commit_offsets(c: kafkaconn.Kconn, m: KgroupMembership,
                       offsets: [KgroupOffset]) -> Result<KgroupOffsets, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkagroup.commit_offsets")
+    let request = kafkareq.offset_commit_request(m.group_id, m.generation_id, m.member_id,
+                                                 commit_topics(offsets))
+    let outcome = kafkaconn.call(c, KafkaOffsetCommitReq(request))!
+    match outcome.response
+        kafkaresp.KafkaOffsetCommitResp(v) => committed_from(outcome.conn, offsets, v)
+        // cov: skip — the same completeness arm, for an OffsetCommit reply.
+        _                                  => Err(kafkaclienterror.KclientBadConfig("commit_offsets",
+                 "an OffsetCommit request for ${m.group_id} was answered with something else"))
 
 // Read the group's stored offsets.
 //
@@ -461,7 +913,19 @@ pub fn commit_offsets(c: kafkaconn.Kconn, m: KgroupMembership,
 // new consumer to its reset policy.
 pub fn fetch_offsets(c: kafkaconn.Kconn, group_id: Str,
                      topics: [Str]) -> Result<KgroupOffsets, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkagroup.fetch_offsets")
+    // ASK FOR EVERYTHING AND KEEP WHAT WAS NAMED.  The protocol's
+    // all-partitions form is a NULL topic list; a topic entry carrying
+    // a name and no partition indexes asks for no partitions of that
+    // topic, so a request built that way would answer nothing and look
+    // exactly like a group that has never committed.  The
+    // coordinator's answer is filtered here instead.
+    let request = kafkareq.offset_fetch_all(group_id)
+    let outcome = kafkaconn.call(c, KafkaOffsetFetchReq(request))!
+    match outcome.response
+        kafkaresp.KafkaOffsetFetchResp(v) => fetched_from(outcome.conn, group_id, topics, v)
+        // cov: skip — the same completeness arm, for an OffsetFetch reply.
+        _                                 => Err(kafkaclienterror.KclientBadConfig("fetch_offsets",
+                 "an OffsetFetch request for ${group_id} was answered with something else"))
 
 // An offset for a partition.
 //
@@ -474,7 +938,8 @@ pub fn fetch_offsets(c: kafkaconn.Kconn, group_id: Str,
 //     println("${kafkagroup.offset("orders", 0, 41001).next_offset}")
 // ```
 pub fn offset(topic: Str, partition: Int, next_offset: Int) -> KgroupOffset
-    todo("kafka-nv.kafkagroup.offset")
+    KgroupOffset { topic: topic, partition: partition, next_offset: next_offset,
+                   leader_epoch: -1, metadata: "" }
 
 // Whether a stored offset means "this group has never committed here".
 //
@@ -489,4 +954,4 @@ pub fn offset(topic: Str, partition: Int, next_offset: Int) -> KgroupOffset
 //     println("${kafkagroup.is_uncommitted(kafkagroup.offset("orders", 0, -1))}")   // true
 // ```
 pub fn is_uncommitted(o: KgroupOffset) -> Bool
-    todo("kafka-nv.kafkagroup.is_uncommitted")
+    o.next_offset == -1

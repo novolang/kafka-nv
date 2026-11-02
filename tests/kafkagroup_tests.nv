@@ -1,15 +1,14 @@
 // kafkagroup_tests.nv — the API suite for membership, which is a state
 // machine and therefore assertable without a coordinator.
 //
-// RED ON PURPOSE: every assertion reaches `not implemented:
-// kafka-nv.kafkagroup.<fn>`.
-//
 // GROUP MEMBERSHIP IS WHERE A KAFKA CLIENT IS HARDEST TO TEST, and the
 // reason is usually that the state is entangled with the socket.  Here
 // it is not: the member id, the generation, the leadership, the
 // transitions and the leader's assignment computation are all pure, so
-// this suite drives the whole cycle with no cluster.  Four functions in
-// the module declare `[net, time]`, and they are the four at the end.
+// this suite drives the whole cycle with no cluster.  Five functions in
+// the module declare `[net, time]` — `join`, `sync`, `heartbeat`,
+// `commit_offsets` and `fetch_offsets` — and they are the five at the
+// end.
 
 use std.test
 use kafkaconn

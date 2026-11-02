@@ -1,0 +1,780 @@
+// kafka_impl_tests.nv — the arithmetic, the state machines and the
+// encodings, asserted against values worked out by hand.
+//
+// THE INTERFACE SUITES STATE A SHAPE AND THE EDGE SUITE ANSWERS A
+// SOCKET; NEITHER EXERCISES THE MIDDLE.  A partitioner's modulo, a
+// range assignor's leftover partitions, a cursor that has to agree
+// with the Java client's byte for byte — all of it is pure, none of it
+// needs a broker, and all of it is where a Kafka client is quietly
+// wrong.  This suite is that middle.
+//
+// One connection appears below, because a producer and a consumer are
+// values that carry one; nothing in this file writes to it or reads
+// from it.
+
+use std.test
+use std.net
+use kafkaconn
+use kafkaclienterror
+use kafkaconsumer
+use kafkaerror
+use kafkagroup
+use kafkaproducer
+use kafkarecords
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// A connected socket and the peer at the other end of it.
+//
+// A PRODUCER AND A CONSUMER ARE VALUES THAT CARRY A CONNECTION, and
+// nothing in this file writes through one: `send` buffers, `flush`
+// over an empty cluster has no leader to write to, and a configuration
+// question never reaches a broker.  The connection exists so that the
+// pure surface can be reached at all.
+struct Loopback
+    conn: kafkaconn.Kconn
+    peer: Sock
+
+fn loopback() -> Loopback [net, time]
+    let Some(server) = net.listen_on("127.0.0.1", 0) else core.panic.panic("kafka_impl_tests: no loopback listener")
+    let port = net.local_port(server)
+    let Ok(c) = kafkaconn.connect(kafkaconn.default_options("kafka-nv impl suite"),
+                                  kafkaconn.address("127.0.0.1", port)) else
+        core.panic.panic("kafka_impl_tests: the client would not connect")
+    let Some((peer, _)) = net.accept(server) else core.panic.panic("kafka_impl_tests: the connection was not accepted")
+    net.close(server)
+    Loopback { conn: c, peer: peer }
+
+// Every partition a member-assignment list covers, as
+// `member:topic:partition`, in member order.
+//
+// FLATTENED RATHER THAN INDEXED.  Reading an element out of a list that
+// is a field of a struct field — `list.get(m.assignment.entries, 0)`
+// and then a field of it — answers the element's own list field EMPTY
+// on novo 0.20.2; a `for` walk reads it correctly.  Filed as
+// `memory-perceus/a-list-element-of-a-nested-struct-field-reads-back-empty`.
+// A member whose share is empty contributes `member:<none>`, so that
+// "every member gets an entry" is assertable from the flat list alone.
+fn flat_assignments(ms: [KgroupMemberAssignment]) -> [Str]
+    var out: [Str] = []
+    for m in ms
+        var any = false
+        for e in m.assignment.entries
+            for p in e.partitions
+                out = list.push(out, "${m.member_id}:${e.topic}:${p}")
+                any = true
+        if not any
+            out = list.push(out, "${m.member_id}:<none>")
+    out
+
+// Every partition of a flat topic-partition list, as `topic:partition`.
+fn flat_partitions(ps: [KgroupTopicPartition]) -> [Str]
+    let out: [Str] = ps |> list.map(p => "${p.topic}:${p.partition}")
+    out
+
+// Every partition one assignment covers, as `topic:partition`, in the
+// order the assignment lists them.
+fn flat_assignment(a: KgroupAssignment) -> [Str]
+    var out: [Str] = []
+    for e in a.entries
+        out = list.append(out, e.partitions |> list.map(p => "${e.topic}:${p}"))
+    out
+
+@test
+fn test_every_fault_has_a_stable_code_and_a_sentence_with_no_wire_text_in_it() [io]
+    test.case("a codec fault keeps the codec's own message and is not retriable")
+    let bad_magic = kafkaclienterror.of_codec_fault(KafkaBadMagic(1))
+    test.assert(kafkaclienterror.code(bad_magic) == "codec_fault")
+    test.assert(kafkaclienterror.message(bad_magic)
+                == kafkaerror.fault_message(KafkaBadMagic(1)))
+    test.assert(not kafkaclienterror.is_retriable(bad_magic))
+
+    test.case("a broker error carries the protocol's code and the topic it was about")
+    let refused = kafkaclienterror.of_error_code(KafkaErrUnknownTopicOrPartition, "orders", 3)
+    match refused
+        None    => test.fail("a real error code is not success")
+        Some(f) =>
+            test.assert(kafkaclienterror.code(f) == "broker_error")
+            test.assert(kafkaclienterror.message(f)
+                        == "the broker answered ${kafkaerror.error_code_name(KafkaErrUnknownTopicOrPartition)} about orders[3]")
+            match kafkaclienterror.error_code_of(f)
+                Some(c) => test.assert(c == KafkaErrUnknownTopicOrPartition)
+                None    => test.fail("a broker fault must carry its code")
+            test.assert(kafkaclienterror.needs_metadata_refresh(f))
+
+    test.case("KafkaErrNone is an absence and not a fault")
+    match kafkaclienterror.of_error_code(KafkaErrNone, "orders", 3)
+        Some(_) => test.fail("KafkaErrNone is not a fault")
+        None    => test.assert(true)
+
+    test.case("a partition of -1 is omitted, because the code was not about one")
+    let whole = kafkaclienterror.of_error_code(KafkaErrUnknownTopicOrPartition, "orders", -1)!
+    test.assert(kafkaclienterror.message(whole)
+                == "the broker answered ${kafkaerror.error_code_name(KafkaErrUnknownTopicOrPartition)} about orders")
+
+    test.case("the transient cluster states are worth retrying and the program's own faults are not")
+    test.assert(kafkaclienterror.is_retriable(KclientNoLeader("orders", 0)))
+    test.assert(kafkaclienterror.is_retriable(KclientNoCoordinator("indexers")))
+    test.assert(kafkaclienterror.is_retriable(KclientConnectFailed("h", 1, "refused")))
+    test.assert(kafkaclienterror.is_retriable(KclientConnectionLost("a produce")))
+    test.assert(kafkaclienterror.is_retriable(KclientTimedOut("a fetch", 500)))
+    test.assert(kafkaclienterror.is_retriable(KclientNoBroker(2, "both refused")))
+    test.assert(kafkaclienterror.is_retriable(KclientRebalanceRequired("indexers")))
+    test.assert(not kafkaclienterror.is_retriable(KclientRecordTooLarge(2000, 1024)))
+    test.assert(not kafkaclienterror.is_retriable(KclientOffsetUnknown("orders", 0)))
+    test.assert(not kafkaclienterror.is_retriable(KclientFenced("there are two of this program")))
+    test.assert(not kafkaclienterror.is_retriable(KclientClosed("the producer")))
+    test.assert(not kafkaclienterror.is_retriable(KclientNotSupported("create_topic", "no encoder")))
+
+    test.case("only the two a program can fix by changing itself are configuration faults")
+    test.assert(kafkaclienterror.is_configuration_fault(KclientBadConfig("linger_ms", "is past the request timeout")))
+    test.assert(kafkaclienterror.is_configuration_fault(KclientRecordTooLarge(2000, 1024)))
+    test.assert(not kafkaclienterror.is_configuration_fault(KclientNoLeader("orders", 0)))
+    test.assert(not kafkaclienterror.is_configuration_fault(KclientFenced("two of this program")))
+
+    test.case("a lost connection replaces the socket; a correlation fault does too, a bad magic does not")
+    test.assert(kafkaclienterror.needs_reconnect(KclientConnectionLost("a produce")))
+    test.assert(kafkaclienterror.needs_reconnect(
+        kafkaclienterror.of_codec_fault(KafkaBadVarint(3, "ten bytes"))))
+    test.assert(not kafkaclienterror.needs_reconnect(bad_magic))
+
+    test.case("only the coordinator states move the coordinator cache")
+    let no_coord = KclientNoCoordinator("indexers")
+    test.assert(kafkaclienterror.needs_coordinator_refresh(no_coord))
+    test.assert(not kafkaclienterror.needs_metadata_refresh(no_coord))
+    test.assert(kafkaclienterror.needs_metadata_refresh(KclientNoLeader("orders", 0)))
+    test.assert(not kafkaclienterror.needs_coordinator_refresh(KclientNoLeader("orders", 0)))
+
+    test.case("a code is short, stable and free of anything the wire supplied")
+    test.assert(kafkaclienterror.code(KclientConnectFailed("evil.example.invalid", 9092, "refused"))
+                == "connect_failed")
+    test.assert(kafkaclienterror.code(KclientNoLeader("orders; DROP TABLE topics", 0)) == "no_leader")
+    test.assert(kafkaclienterror.code(KclientBadConfig("acks", "is not all")) == "bad_config")
+
+    test.case("one of every variant, so that no arm of the taxonomy goes unread")
+    // A fault a caller cannot construct is a fault a caller cannot
+    // test, so every variant is public and every one is walked here.
+    let all: [KclientFault] = [KclientCodecFault(KafkaBadMagic(1)),
+         KclientBrokerError(KafkaErrNotLeaderOrFollower, "orders", 0),
+         KclientConnectFailed("127.0.0.1", 9092, "refused"),
+         KclientConnectionLost("a fetch"),
+         KclientTimedOut("a fetch", 30000),
+         KclientNoBroker(3, "connection refused"),
+         KclientNoLeader("orders", 2),
+         KclientNoCoordinator("indexers"),
+         KclientBadConfig("linger_ms", "is longer than the request timeout"),
+         KclientNotSupported("CreateTopics", "kafka-codec-nv does not encode it"),
+         KclientRecordTooLarge(8388608, 1048576),
+         KclientOffsetUnknown("orders", 2),
+         KclientRebalanceRequired("indexers"),
+         KclientFenced("another member holds this instance id"),
+         KclientClosed("the producer")]
+    var codes: [Str] = []
+    for f in all
+        let c = kafkaclienterror.code(f)
+        // A slug and not a sentence: this is what a program branches on.
+        test.assert(not str.contains(c, " "))
+        test.assert(not list.contains(codes, c))
+        codes = list.push(codes, c)
+        test.assert(not str.is_empty(kafkaclienterror.message(f)))
+        // Asked and not asserted on: each is a decision a caller makes,
+        // and none of them may panic or answer differently twice.
+        let _ = kafkaclienterror.is_retriable(f)
+        let _ = kafkaclienterror.needs_metadata_refresh(f)
+        let _ = kafkaclienterror.needs_coordinator_refresh(f)
+        let _ = kafkaclienterror.needs_reconnect(f)
+        let _ = kafkaclienterror.is_configuration_fault(f)
+        let _ = kafkaclienterror.error_code_of(f)
+    test.assert_eq(list.len(codes), 15)
+
+@test
+fn test_a_membership_moves_where_the_coordinator_says_and_a_fencing_is_terminal() [io]
+    let m = kafkagroup.membership("indexers")
+    test.assert(m.generation_id == -1)
+    test.assert(m.member_id == "")
+    test.assert(not m.is_leader)
+    test.assert(kafkagroup.state_of(m) == KgroupUnjoined)
+    test.assert(not kafkagroup.is_stable(m))
+
+    test.case("MEMBER_ID_REQUIRED is a round trip, not a failure")
+    let waiting = kafkagroup.on_error(m, KafkaErrMemberIdRequired)
+    test.assert(kafkagroup.state_of(waiting) == KgroupJoining)
+    test.assert(kafkagroup.is_membership_event(KafkaErrMemberIdRequired))
+
+    test.case("a rebalance moves a stable member back to rejoin")
+    let stable = KgroupMembership { group_id: "indexers", member_id: "m-1", instance_id: "",
+                                    generation_id: 7, leader_id: "m-1", is_leader: true,
+                                    protocol_name: "range", state: KgroupStable }
+    test.assert(kafkagroup.is_stable(stable))
+    for code in [KafkaErrRebalanceInProgress, KafkaErrIllegalGeneration]
+        let moved = kafkagroup.on_error(stable, code)
+        test.assert(kafkagroup.state_of(moved) == KgroupRebalancing)
+        // The assignment is gone but the id is not: the member is still
+        // in the group and rejoins with the id the coordinator gave it.
+        test.assert(moved.member_id == "m-1")
+        test.assert(moved.generation_id == 7)
+        test.assert(kafkagroup.is_membership_event(code))
+
+    test.case("an unknown member starts over with an empty id and keeps its instance id")
+    let static_member = kafkagroup.with_instance_id(stable, "pod-3")
+    let forgotten = kafkagroup.on_error(static_member, KafkaErrUnknownMemberId)
+    test.assert(forgotten.member_id == "")
+    test.assert(forgotten.instance_id == "pod-3")
+    test.assert(forgotten.generation_id == -1)
+    test.assert(not forgotten.is_leader)
+    test.assert(kafkagroup.state_of(forgotten) == KgroupUnjoined)
+
+    test.case("a fencing is terminal and is not a membership event")
+    let fenced = kafkagroup.on_error(stable, KafkaErrFencedInstanceId)
+    test.assert(kafkagroup.state_of(fenced) == KgroupFenced)
+    test.assert(not kafkagroup.is_membership_event(KafkaErrFencedInstanceId))
+    // And nothing moves it back: the next ordinary error leaves it
+    // where it is.
+    test.assert(kafkagroup.state_of(kafkagroup.on_error(fenced, KafkaErrNone))
+                == KgroupFenced)
+
+    test.case("an unrelated error changes nothing")
+    test.assert(kafkagroup.state_of(kafkagroup.on_error(stable, KafkaErrTopicAuthorizationFailed))
+                == KgroupStable)
+    test.assert(not kafkagroup.is_membership_event(KafkaErrUnknownTopicOrPartition))
+
+    test.case("losing the coordinator's connection resets what cannot be confirmed")
+    test.assert(kafkagroup.state_of(kafkagroup.reset_membership(stable)) == KgroupUnjoined)
+
+    test.case("the two protocol names are the Java client's, and the sticky ones are absent")
+    test.assert(kafkagroup.assignor_name(KgroupRange) == "range")
+    test.assert(kafkagroup.assignor_name(KgroupRoundRobin) == "roundrobin")
+    match kafkagroup.assignor_named("range")
+        Some(a) => test.assert(a == KgroupRange)
+        None    => test.fail("range is the default protocol")
+    match kafkagroup.assignor_named("cooperative-sticky")
+        Some(_) => test.fail("this release does not implement cooperative-sticky")
+        None    => test.assert(true)
+
+@test
+fn test_the_range_assignor_cuts_each_topic_into_contiguous_runs() [io]
+    let a = KgroupMember { member_id: "a", instance_id: "",
+                           subscription: kafkagroup.subscription(["orders"]) }
+    let b = KgroupMember { member_id: "b", instance_id: "",
+                           subscription: kafkagroup.subscription(["orders"]) }
+    var orders: [KgroupTopicPartition] = []
+    var i = 0
+    while i < 5
+        orders = list.push(orders, KgroupTopicPartition { topic: "orders", partition: i })
+        i = i + 1
+
+    test.case("five partitions over two members: the first gets the leftover")
+    let out = kafkagroup.assign(KgroupRange, [a, b], orders)
+    // 5 / 2 = 2 each with 1 spare, and the spare goes to the first
+    // subscriber: a reads 0, 1 and 2; b reads 3 and 4.  Contiguous,
+    // never interleaved — that is the whole difference from roundrobin.
+    let flat = flat_assignments(out)
+    test.assert_eq(list.len(flat), 5)
+    test.assert(list.get(flat, 0) == "a:orders:0")
+    test.assert(list.get(flat, 1) == "a:orders:1")
+    test.assert(list.get(flat, 2) == "a:orders:2")
+    test.assert(list.get(flat, 3) == "b:orders:3")
+    test.assert(list.get(flat, 4) == "b:orders:4")
+
+    test.case("a member that asked for nothing still gets an entry")
+    let none = kafkagroup.assign(KgroupRange, [a, b], [])
+    // Not an empty answer: silence would leave a member waiting for an
+    // assignment that never arrives.
+    let none_flat = flat_assignments(none)
+    test.assert_eq(list.len(none_flat), 2)
+    test.assert(list.get(none_flat, 0) == "a:<none>")
+    test.assert(list.get(none_flat, 1) == "b:<none>")
+
+    test.case("a topic nobody subscribed to is not handed to anybody")
+    test.assert_eq(list.len(kafkagroup.assign(KgroupRange, [], orders)), 0)
+
+    test.case("a member subscribed to one of two topics gets only runs of the one it asked for")
+    let only_orders = KgroupMember { member_id: "a", instance_id: "",
+                                     subscription: kafkagroup.subscription(["orders"]) }
+    let both = KgroupMember { member_id: "b", instance_id: "",
+                              subscription: kafkagroup.subscription(["orders", "payments"]) }
+    var payload: [KgroupTopicPartition] = orders
+    var p = 0
+    while p < 3
+        payload = list.push(payload, KgroupTopicPartition { topic: "payments", partition: p })
+        p = p + 1
+    // orders goes to both members, so it is cut 3/2; payments goes to
+    // one, so it is not cut at all.  A member's topics are listed in
+    // topic order, which is why b's payments run comes after its orders.
+    let mixed = flat_assignments(kafkagroup.assign(KgroupRange, [only_orders, both], payload))
+    test.assert_eq(list.len(mixed), 8)
+    test.assert(list.get(mixed, 0) == "a:orders:0")
+    test.assert(list.get(mixed, 2) == "a:orders:2")
+    test.assert(list.get(mixed, 3) == "b:orders:3")
+    test.assert(list.get(mixed, 4) == "b:orders:4")
+    test.assert(list.get(mixed, 5) == "b:payments:0")
+    test.assert(list.get(mixed, 7) == "b:payments:2")
+
+@test
+fn test_the_roundrobin_assignor_deals_every_partition_to_a_subscriber() [io]
+    let a = KgroupMember { member_id: "a", instance_id: "",
+                           subscription: kafkagroup.subscription(["orders"]) }
+    let b = KgroupMember { member_id: "b", instance_id: "",
+                           subscription: kafkagroup.subscription(["orders"]) }
+    var orders: [KgroupTopicPartition] = []
+    var i = 0
+    while i < 4
+        orders = list.push(orders, KgroupTopicPartition { topic: "orders", partition: i })
+        i = i + 1
+
+    test.case("four partitions over two members alternate")
+    let out = kafkagroup.assign(KgroupRoundRobin, [a, b], orders)
+    // Dealt one at a time: a takes 0, b takes 1, a takes 2, b takes 3.
+    let flat = flat_assignments(out)
+    test.assert_eq(list.len(flat), 4)
+    test.assert(list.get(flat, 0) == "a:orders:0")
+    test.assert(list.get(flat, 1) == "a:orders:2")
+    test.assert(list.get(flat, 2) == "b:orders:1")
+    test.assert(list.get(flat, 3) == "b:orders:3")
+
+    test.case("a member that did not subscribe is skipped, not given the partition")
+    // b subscribes to a topic the payload does not contain, so every
+    // partition falls past it to a; b is still told its share is empty.
+    let only_b = KgroupMember { member_id: "b", instance_id: "",
+                                subscription: kafkagroup.subscription(["payments"]) }
+    let skipped = flat_assignments(kafkagroup.assign(KgroupRoundRobin, [a, only_b], orders))
+    test.assert_eq(list.len(skipped), 5)
+    test.assert(list.get(skipped, 0) == "a:orders:0")
+    test.assert(list.get(skipped, 3) == "a:orders:3")
+    test.assert(list.get(skipped, 4) == "b:<none>")
+
+    test.case("no members at all assigns nothing rather than looping")
+    test.assert_eq(list.len(kafkagroup.assign(KgroupRoundRobin, [], orders)), 0)
+
+@test
+fn test_a_subscription_and_an_assignment_round_trip_through_the_members_own_bytes() [io]
+    test.case("a subscription is the Java client's ConsumerProtocolSubscription")
+    let s = kafkagroup.subscription(["orders", "payments"])
+    let wire = kafkagroup.encode_subscription(s)
+    // Version 0 first, then a string array of two topics, then user
+    // data.  The version is the format's own discriminator.
+    test.assert_eq(bytes.byte_at(wire, 0) ?? -1, 0)
+    test.assert_eq(bytes.byte_at(wire, 1) ?? -1, 0)
+    match kafkagroup.decode_subscription(wire)
+        Err(_)   => test.fail("this suite wrote those bytes")
+        Ok(back) =>
+            test.assert_eq(list.len(back.topics), 2)
+            test.assert(list.get(back.topics, 0) == "orders")
+            test.assert(list.get(back.topics, 1) == "payments")
+            test.assert_eq(bytes.len(back.user_data), 0)
+
+    test.case("an assignment round trips with its topics and partitions")
+    let assignment = KgroupAssignment {
+        entries: [KgroupAssigned { topic: "orders", partitions: [0, 2] },
+                  KgroupAssigned { topic: "payments", partitions: [1] }],
+        user_data: bytes.zeros(0) }
+    match kafkagroup.decode_assignment(kafkagroup.encode_assignment(assignment))
+        Err(_)   => test.fail("this suite wrote those bytes")
+        Ok(back) =>
+            test.assert_eq(list.len(back.entries), 2)
+            let orders = list.get(back.entries, 0)
+            let payments = list.get(back.entries, 1)
+            test.assert(orders.topic == "orders")
+            test.assert_eq(list.len(orders.partitions), 2)
+            test.assert_eq(list.get(orders.partitions, 1), 2)
+            test.assert(payments.topic == "payments")
+            test.assert_eq(list.get(payments.partitions, 0), 1)
+
+    test.case("and flattening it names every partition once")
+    let flat = kafkagroup.assigned_partitions(assignment)
+    test.assert_eq(list.len(flat), 3)
+    test.assert(list.get(flat, 1).topic == "orders")
+    test.assert_eq(list.get(flat, 1).partition, 2)
+    test.assert(list.get(flat, 2).topic == "payments")
+
+    test.case("an empty assignment is legal and decodes to nothing")
+    test.assert_eq(list.len(kafkagroup.empty_assignment().entries), 0)
+    match kafkagroup.decode_assignment(kafkagroup.encode_assignment(kafkagroup.empty_assignment()))
+        Err(_)   => test.fail("an empty assignment is what a follower is told")
+        Ok(back) => test.assert_eq(list.len(back.entries), 0)
+
+    test.case("a blob from a version this release does not read is refused, not guessed at")
+    match kafkagroup.decode_subscription(bytes.from_str(""))
+        Err(_) => test.assert(true)
+        Ok(_)  => test.fail("an empty buffer is not a subscription")
+
+@test
+fn test_a_producer_buffers_by_partition_and_refuses_what_it_cannot_send() [io, net, time]
+    let l = loopback()
+    let narrow = kafkaproducer.with_batching(kafkaproducer.default_config(), 1024, 4096)
+
+    test.case("a new producer holds nothing, is not full and owes no flush")
+    let p = kafkaproducer.producer(l.conn, kafkaconn.empty_cluster(), narrow)
+    test.assert_eq(kafkaproducer.buffered_count(p), 0)
+    test.assert_eq(kafkaproducer.buffered_bytes(p), 0)
+    test.assert_eq(kafkaproducer.pending_partitions(p), 0)
+    test.assert(not kafkaproducer.is_full(p))
+    test.assert(not kafkaproducer.linger_elapsed(p, 0))
+    test.assert(not kafkaproducer.should_flush(p))
+
+    test.case("a named partition needs no leader, and send buffers rather than sends")
+    let m = kafkaproducer.to_partition(
+                kafkaproducer.message("orders", bytes.from_str("k"), bytes.from_str("v")), 0)
+    let first = kafkaproducer.send(p, m)!
+    test.assert_eq(first.queued, 1)
+    test.assert(not first.must_flush)
+    test.assert_eq(kafkaproducer.buffered_count(first.producer), 1)
+    test.assert_eq(kafkaproducer.pending_partitions(first.producer), 1)
+    test.assert(kafkaproducer.buffered_bytes(first.producer) > 0)
+
+    test.case("records for one partition share a batch, and two partitions are two batches")
+    let two = kafkaproducer.send(first.producer, m)!
+    test.assert_eq(two.queued, 2)
+    test.assert_eq(kafkaproducer.pending_partitions(two.producer), 1)
+    let other = kafkaproducer.to_partition(m, 1)
+    let split = kafkaproducer.send(two.producer, other)!
+    test.assert_eq(split.queued, 3)
+    test.assert_eq(kafkaproducer.pending_partitions(split.producer), 2)
+    // Back to the first partition: the batch is found and replaced, not
+    // duplicated, so a partition is one batch however many sends it takes.
+    let again = kafkaproducer.send(split.producer, m)!
+    test.assert_eq(again.queued, 4)
+    test.assert_eq(kafkaproducer.pending_partitions(again.producer), 2)
+
+    test.case("a record too large for the request ceiling is refused before it is buffered")
+    let huge = kafkaproducer.to_partition(
+                   kafkaproducer.message("orders", bytes.from_str("k"), bytes.zeros(8192)), 0)
+    match kafkaproducer.send(again.producer, huge)
+        Ok(_)  => test.fail("an 8192-byte record cannot fit a 4096-byte request")
+        Err(f) =>
+            test.assert(kafkaclienterror.code(f) == "record_too_large")
+            test.assert(str.contains(kafkaclienterror.message(f), "4096"))
+    test.assert_eq(kafkaproducer.buffered_count(again.producer), 4)
+
+    test.case("the linger is measured from the batch's own instant, not from a clock in here")
+    let dated = kafkaproducer.producer(l.conn, kafkaconn.empty_cluster(),
+                                       kafkaproducer.with_linger(kafkaproducer.default_config(), 50))
+    let unstamped = kafkaproducer.send(dated, m)!
+    // A batch with no instant in it holds no deadline to measure, so it
+    // does not linger: a full batch or the caller's own flush sends it.
+    test.assert(not kafkaproducer.linger_elapsed(unstamped.producer, 1789000000000))
+    let stamped = kafkaproducer.send(unstamped.producer,
+                                     kafkaproducer.at_time(other, 1789000000000))!
+    test.assert(not kafkaproducer.linger_elapsed(stamped.producer, 1789000000049))
+    test.assert(kafkaproducer.linger_elapsed(stamped.producer, 1789000000050))
+    test.assert(kafkaproducer.should_flush(stamped.producer))
+
+    test.case("the batch ceiling is per batch, and the total is the cheap question before it")
+    // Two partitions at 700 bytes each are 1400 buffered against a
+    // 1024-byte ceiling and neither batch has reached it, so the
+    // producer is not full; one 700-byte batch alone is not full
+    // either.  This is why the ceiling is asked per batch and not of
+    // the total.
+    let wide = kafkaproducer.producer(l.conn, kafkaconn.empty_cluster(), narrow)
+    let half = kafkaproducer.to_partition(
+                   kafkaproducer.message("orders", bytes.from_str("k"), bytes.zeros(700)), 0)
+    let one_batch = kafkaproducer.send(wide, half)!
+    test.assert(not kafkaproducer.is_full(one_batch.producer))
+    let two_batches = kafkaproducer.send(one_batch.producer, kafkaproducer.to_partition(half, 1))!
+    test.assert(kafkaproducer.buffered_bytes(two_batches.producer) >= 1024)
+    test.assert(not kafkaproducer.is_full(two_batches.producer))
+    test.assert(kafkaproducer.is_full(kafkaproducer.send(two_batches.producer, half)!.producer))
+
+    test.case("flush with no leader names the partitions it could not reach")
+    match kafkaproducer.flush(stamped.producer)
+        Err(f) => test.fail("an unreachable partition is a per-partition result and not a failed flush: ${kafkaclienterror.message(f)}")
+        Ok(f)  =>
+            test.assert_eq(list.len(f.results), 2)
+            var refusals = 0
+            for r in f.results
+                test.assert_eq(r.base_offset, -1)
+                if let Some(e) = r.error
+                    test.assert(kafkaclienterror.code(e) == "no_leader")
+                    refusals = refusals + 1
+            test.assert_eq(refusals, 2)
+            // Nothing was written, so nothing was dropped: the caller
+            // still holds every record it buffered.
+            test.assert_eq(kafkaproducer.buffered_count(f.producer), 2)
+
+    test.case("a leader this connection is not is refused per partition, not dropped")
+    // One socket to one broker: a batch whose leader is elsewhere
+    // cannot be written from here, and the caller is told which
+    // partition it was and where the leader was.
+    let elsewhere = KconnCluster {
+        brokers: [KconnAddress { host: "10.0.0.9", port: 9092, node_id: 1 }],
+        topics: [KconnTopic { name: "orders", topic_id: "", is_internal: false,
+                              partitions: [KconnPartition { index: 0, leader_id: 1,
+                                                            leader_epoch: 0,
+                                                            replica_nodes: [1],
+                                                            in_sync_nodes: [1] }] }],
+        controller_id: 1, cluster_id: "elsewhere", fetched_at_millis: 0, coordinators: [] }
+    let far = kafkaproducer.producer(l.conn, elsewhere, kafkaproducer.default_config())
+    let queued = kafkaproducer.send(far, m)!
+    match kafkaproducer.flush(queued.producer)
+        Err(f) => test.fail("a batch for another broker is a result and not a failed flush: ${kafkaclienterror.message(f)}")
+        Ok(f)  =>
+            test.assert_eq(list.len(f.results), 1)
+            var refused = 0
+            for r in f.results
+                if let Some(e) = r.error
+                    test.assert(kafkaclienterror.code(e) == "connect_failed")
+                    test.assert(str.contains(kafkaclienterror.message(e), "10.0.0.9"))
+                    refused = refused + 1
+            test.assert_eq(refused, 1)
+            test.assert_eq(kafkaproducer.buffered_count(f.producer), 1)
+
+    test.case("flush with nothing buffered answers nothing and does not touch the socket")
+    let empty = kafkaproducer.producer(l.conn, kafkaconn.empty_cluster(),
+                                       kafkaproducer.default_config())
+    let nothing = kafkaproducer.flush(empty)!
+    test.assert_eq(list.len(nothing.results), 0)
+
+    test.case("check_config names the field that cannot work")
+    let base = kafkaproducer.default_config()
+    match kafkaproducer.check_config(base, l.conn)
+        Some(f) => test.fail("the configuration this package ships is the one it can run: ${kafkaclienterror.message(f)}")
+        None    => test.assert(true)
+    match kafkaproducer.check_config(kafkaproducer.with_batching(base, 8192, 4096), l.conn)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "batch_max_bytes"))
+        None    => test.fail("a full batch above the request ceiling could never be sent")
+    match kafkaproducer.check_config(kafkaproducer.with_linger(base, 60000), l.conn)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "linger_ms"))
+        None    => test.fail("a linger longer than the broker timeout is a disconnect, not a wait")
+    let idem = kafkaproducer.with_idempotence(base, true)!
+    match kafkaproducer.with_idempotence(kafkaproducer.with_acks(idem, KproducerAckLeader), true)
+        Ok(_)  => test.fail("idempotence needs acks = all")
+        Err(f) => test.assert(str.contains(kafkaclienterror.message(f), "acks"))
+    let in_flight = KproducerConfig { acks: KproducerAckAll, linger_ms: 5,
+                                      batch_max_bytes: 16384, max_request_bytes: 1048576,
+                                      request_timeout_ms: 30000,
+                                      compression: KafkaNoCompression,
+                                      partitioner: KproducerByKeyHash, retries: 5,
+                                      retry_backoff_ms: 100, retry_jitter_ms: 0,
+                                      max_in_flight: 9, idempotent: true }
+    match kafkaproducer.with_idempotence(in_flight, true)
+        Ok(_)  => test.fail("idempotence allows five requests in flight and no more")
+        Err(f) => test.assert(str.contains(kafkaclienterror.message(f), "max_in_flight"))
+    match kafkaproducer.check_config(in_flight, l.conn)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "max_in_flight"))
+        None    => test.fail("nine requests in flight under idempotence reorders the retries")
+    // A codec the connection does not hold is a start-up fault rather
+    // than a surprise at the first flush.
+    match kafkaproducer.check_config(kafkaproducer.with_compression(base, KafkaZstd), l.conn)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "compression"))
+        None    => test.fail("this connection holds no zstd codec")
+    test.case("close flushes and then refuses further sends")
+    let closed = kafkaproducer.close(empty)!
+    match kafkaproducer.send(closed.producer, m)
+        Ok(_)  => test.fail("a closed producer must not buffer")
+        Err(f) => test.assert(kafkaclienterror.code(f) == "closed")
+
+    net.close(l.peer)
+
+@test
+fn test_a_consumer_config_and_its_positions_keep_the_off_by_one_in_one_place() [io, net, time]
+    let l = loopback()
+    let ok = kafkaconsumer.default_config("indexers", ["orders"])
+
+    test.case("the configuration this package ships is one it can run")
+    match kafkaconsumer.check_config(ok, l.conn)
+        Some(f) => test.fail("the default configuration is the one this package ships: ${kafkaclienterror.message(f)}")
+        None    => test.assert(true)
+
+    test.case("a consumer with no topics is refused")
+    match kafkaconsumer.check_config(kafkaconsumer.default_config("indexers", []), l.conn)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "topics"))
+        None    => test.fail("a consumer subscribed to nothing would poll forever")
+
+    test.case("a fetch that outlives the request deadline tears down its own connection")
+    match kafkaconsumer.check_config(
+              kafkaconsumer.with_fetch_window(ok, 60000, 1, 52428800), l.conn)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "max_wait_ms"))
+        None    => test.fail("a 60-second long poll against a 30-second request timeout")
+
+    test.case("a partition ceiling above the response ceiling can never be reached")
+    match kafkaconsumer.check_config(kafkaconsumer.with_fetch_window(ok, 500, 1, 4096), l.conn)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "partition_max_bytes"))
+        None    => test.fail("1048576 per partition inside a 4096-byte response")
+
+    test.case("a commit interval longer than the session timeout evicts the member it commits for")
+    let short_session = kafkaconsumer.with_group_timeouts(ok, 20000, 300000)
+    match kafkaconsumer.check_config(
+              kafkaconsumer.with_auto_commit(short_session, true, 30000), l.conn)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "auto_commit_interval_ms"))
+        None    => test.fail("a member evicted before its first commit")
+
+    test.case("automatic commit on a consumer with no group has nowhere to commit")
+    match kafkaconsumer.check_config(
+              kafkaconsumer.with_auto_commit(kafkaconsumer.standalone_config(["orders"]),
+                                             true, 1000),
+                                             l.conn)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "group_id"))
+        None    => test.fail("committing a position needs a group to commit it to")
+
+    test.case("a reset policy is named, read back, and an unknown name is nothing")
+    test.assert(kafkaconsumer.reset_name(KconsumerEarliest) == "earliest")
+    test.assert(kafkaconsumer.reset_name(KconsumerLatest) == "latest")
+    // Kafka's own spelling for "refuse to guess".
+    test.assert(kafkaconsumer.reset_name(KconsumerRefuse) == "none")
+    match kafkaconsumer.reset_named("earliest")
+        Some(KconsumerEarliest) => test.assert(true)
+        _                       => test.fail("earliest names the earliest policy")
+    match kafkaconsumer.reset_named("sticky")
+        Some(_) => test.fail("sticky is an assignor and not a reset policy")
+        None    => test.assert(true)
+
+    test.case("positions_after is one past the last offset of each partition")
+    var b = kafkarecords.batch(0, 1789000000000)
+    b = kafkarecords.append(b, kafkarecords.record(bytes.from_str("k"), bytes.from_str("v")))
+    b = kafkarecords.append(b, kafkarecords.record(bytes.from_str("k2"), bytes.from_str("v2")))
+    let records = kafkaconsumer.records_of_batch(b, "orders", 3)
+    test.assert_eq(list.len(records), 2)
+    test.assert_eq(list.get(records, 0).offset, 0)
+    test.assert_eq(list.get(records, 1).offset, 1)
+    let positions = kafkaconsumer.positions_after(records)
+    test.assert_eq(list.len(positions), 1)
+    test.assert_eq(list.get(positions, 0).next_offset, 2)
+    test.assert_eq(list.get(positions, 0).partition, 3)
+
+    test.case("the position never moves backwards, whatever order the records arrive in")
+    var backwards: [KconsumerRecord] = []
+    var i = list.len(records) - 1
+    while i >= 0
+        backwards = list.push(backwards, list.get(records, i))
+        i = i - 1
+    let moved = kafkaconsumer.positions_after(backwards)
+    test.assert_eq(list.len(moved), 1)
+    test.assert_eq(list.get(moved, 0).next_offset, 2)
+
+    test.case("a second partition gets a position of its own")
+    var both: [KconsumerRecord] = records[:]
+    both = list.append(both, kafkaconsumer.records_of_batch(b, "payments", 0))
+    test.assert_eq(list.len(kafkaconsumer.positions_after(both)), 2)
+
+    test.case("a standalone consumer keeps its own positions and owes no heartbeat")
+    let k = kafkaconsumer.consumer(l.conn, kafkaconn.empty_cluster(),
+                                   kafkaconsumer.standalone_config(["orders"]))
+    test.assert_eq(list.len(kafkaconsumer.positions(k)), 0)
+    test.assert_eq(list.len(kafkaconsumer.assignment(k)), 0)
+    test.assert(not kafkaconsumer.heartbeat_due(k))
+    let sought = kafkaconsumer.seek(k, "orders", 0, 41000)
+    test.assert_eq(list.len(kafkaconsumer.positions(sought)), 1)
+    match kafkaconsumer.position_of(sought, "orders", 0)
+        Some(n) => test.assert_eq(n, 41000)
+        None    => test.fail("seek sets a position and position_of reads it back")
+    match kafkaconsumer.position_of(sought, "orders", 9)
+        Some(_) => test.fail("a partition never sought has no position")
+        None    => test.assert(true)
+    // The watermark arrives with a fetch, so a consumer that has
+    // fetched nothing does not know its lag and says so rather than
+    // answering zero.
+    match kafkaconsumer.lag_of(sought, "orders", 0)
+        Some(_) => test.fail("no fetch has happened, so there is no high watermark")
+        None    => test.assert(true)
+
+    net.close(l.peer)
+
+@test
+fn test_the_cluster_snapshot_answers_by_name_or_not_at_all() [io, net, time]
+    let broker_one = KconnAddress { host: "127.0.0.1", port: 9092, node_id: 1 }
+    let broker_two = KconnAddress { host: "127.0.0.1", port: 9093, node_id: 2 }
+    let cl = KconnCluster {
+        brokers: [broker_one, broker_two],
+        topics: [KconnTopic { name: "orders", topic_id: "", is_internal: false,
+                              partitions: [KconnPartition { index: 0, leader_id: 1,
+                                                            leader_epoch: 7,
+                                                            replica_nodes: [1, 2],
+                                                            in_sync_nodes: [1, 2] },
+                                           KconnPartition { index: 1, leader_id: -1,
+                                                            leader_epoch: 0,
+                                                            replica_nodes: [],
+                                                            in_sync_nodes: [] }] }],
+        controller_id: 1, cluster_id: "test-cluster", fetched_at_millis: 1789000000000,
+        coordinators: [KconnCoordinator { group_id: "indexers", address: broker_two,
+                                          found_at_millis: 1789000000000 }] }
+
+    test.case("a leader is named by topic and partition")
+    match kafkaconn.leader_for(cl, "orders", 0)
+        Some(a) => test.assert(a.port == 9092)
+        None    => test.fail("partition 0 is led by node 1")
+    // No leader right now and no such topic are the same answer,
+    // because they mean the same thing to a caller: refresh and retry.
+    match kafkaconn.leader_for(cl, "orders", 1)
+        Some(_) => test.fail("leader id -1 is no leader, not a broker numbered -1")
+        None    => test.assert(true)
+    match kafkaconn.leader_for(cl, "payments", 0)
+        Some(_) => test.fail("the snapshot does not name that topic")
+        None    => test.assert(true)
+
+    test.case("how many partitions a topic has, and a topic nobody knows has none")
+    match kafkaconn.partition_count(cl, "orders")
+        Some(n) => test.assert_eq(n, 2)
+        None    => test.fail("orders is in the snapshot")
+    match kafkaconn.partition_count(cl, "payments")
+        Some(_) => test.fail("an unknown topic has no partition count, not a zero")
+        None    => test.assert(true)
+
+    test.case("the leader epoch comes from the snapshot, and is -1 for what it does not name")
+    test.assert_eq(kafkaconn.leader_epoch(cl, "orders", 0), 7)
+    // A partition the snapshot names carries the epoch it names, even
+    // while it has no leader: the epoch is about the log's history and
+    // not about who is serving it this second.
+    test.assert_eq(kafkaconn.leader_epoch(cl, "orders", 1), 0)
+    test.assert_eq(kafkaconn.leader_epoch(cl, "orders", 9), -1)
+    test.assert_eq(kafkaconn.leader_epoch(cl, "payments", 0), -1)
+
+    test.case("every partition index of a known topic and none of an unknown one")
+    let parts = kafkaconn.partitions_of(cl, "orders")
+    test.assert_eq(list.len(parts), 2)
+    test.assert_eq(list.get(parts, 0), 0)
+    test.assert_eq(list.get(parts, 1), 1)
+    test.assert_eq(list.len(kafkaconn.partitions_of(cl, "payments")), 0)
+
+    test.case("the coordinator cache is a separate lookup from the topics")
+    match kafkaconn.coordinator_for(cl, "indexers")
+        Some(a) => test.assert(a.port == 9093)
+        None    => test.fail("the snapshot names a coordinator for that group")
+    match kafkaconn.coordinator_for(cl, "other")
+        Some(_) => test.fail("a group nobody asked about has no coordinator")
+        None    => test.assert(true)
+
+    test.case("forgetting one coordinator leaves the others and the brokers alone")
+    let forgotten = kafkaconn.forget_coordinator(cl, "indexers")
+    match kafkaconn.coordinator_for(forgotten, "indexers")
+        Some(_) => test.fail("the coordinator was forgotten")
+        None    => test.assert(true)
+    test.assert_eq(list.len(kafkaconn.brokers_of(forgotten)), 2)
+
+    test.case("a snapshot goes stale strictly after the age it is allowed")
+    test.assert(not kafkaconn.is_stale(cl, 1789000000000, 0))
+    test.assert(not kafkaconn.is_stale(cl, 1789000300000, 300000))
+    test.assert(kafkaconn.is_stale(cl, 1789000300001, 300000))
+
+    test.case("fresh metadata replaces the topics and says nothing about coordinators")
+    let merged = kafkaconn.merge_cluster(cl, kafkaconn.empty_cluster())
+    match kafkaconn.coordinator_for(merged, "indexers")
+        Some(_) => test.assert(true)
+        None    => test.fail("a Metadata reply carries no coordinators, so they survive it")
+
+    test.case("the options this package ships are usable, and each refusal names its field")
+    let o = kafkaconn.default_options("novo")
+    match kafkaconn.check_options(o)
+        Some(f) => test.fail("the options this package ships are ones it can run: ${kafkaclienterror.message(f)}")
+        None    => test.assert(true)
+    match kafkaconn.check_options(kafkaconn.with_bootstrap(o, []))
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "bootstrap"))
+        None    => test.fail("a client with nowhere to start")
+    match kafkaconn.check_options(kafkaconn.with_timeouts(o, 1000, 500))
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "request_timeout_ms"))
+        None    => test.fail("a request deadline no longer than a fetch poll disconnects the poll")
+    let tiny_frame = KconnOptions { client_id: "novo", bootstrap: [broker_one],
+                                    transport: KconnPlaintext, connect_timeout_ms: 5000,
+                                    request_timeout_ms: 30000, max_frame_bytes: 1024,
+                                    metadata_max_age_ms: 300000,
+                                    codecs: kafkarecords.no_codecs() }
+    match kafkaconn.check_options(tiny_frame)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "max_frame_bytes"))
+        None    => test.fail("a 1024-byte frame ceiling cannot hold a fetch response")
+    let never_aged = KconnOptions { client_id: "novo", bootstrap: [broker_one],
+                                    transport: KconnPlaintext, connect_timeout_ms: 5000,
+                                    request_timeout_ms: 30000, max_frame_bytes: 104857600,
+                                    metadata_max_age_ms: 0,
+                                    codecs: kafkarecords.no_codecs() }
+    match kafkaconn.check_options(never_aged)
+        Some(f) => test.assert(str.contains(kafkaclienterror.message(f), "metadata_max_age_ms"))
+        None    => test.fail("a snapshot stale before it was fetched")

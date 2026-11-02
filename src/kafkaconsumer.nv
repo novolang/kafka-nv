@@ -1,8 +1,6 @@
 // kafkaconsumer.nv — the fetch loop, the position, and the two
 // decisions a consumer cannot avoid making.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A CONSUMER IS A POSITION AND A LOOP.  It holds, per partition, the
 // offset it will read next; it asks the leader for records from there;
 // it advances.  Everything else — the group, the commits, the resets —
@@ -56,11 +54,642 @@
 // discovering it from a rebalance loop in production is the
 // alternative.
 
+use std.time
 use kafkaclienterror
 use kafkaconn
+use kafkaerror
 use kafkagroup
 use kafkarecords
+use kafkareq
+use kafkaresp
 
+// ── private helpers ──────────────────────────────────────────────────
+
+// Milliseconds since the Unix epoch.
+//
+// `time.now` is whole seconds as a `Float`, so the millisecond field is
+// always `000` — the same reading `kafkaconn` takes for a cache age.
+// A consumer's deadlines are seconds apart, so a clock that moves once
+// a second is enough for them.
+fn now_millis() -> Int [time]
+    time.unix_ts(time.now()) * 1000
+
+// How often this member must heartbeat.
+//
+// A third of the session timeout, which is Kafka's own advice: two
+// missed beats in a row leave a third still on time.  At least one
+// millisecond, because a session timeout of zero or one would
+// otherwise beat without end.
+fn heartbeat_interval_ms(c: KconsumerConfig) -> Int
+    if c.session_timeout_ms / 3 < 1
+        return 1
+    c.session_timeout_ms / 3
+
+// Whether two addresses are the same broker.
+//
+// Same host and port first, because that is what a socket is opened to;
+// then the node id, which a snapshot knows and a bootstrap address does
+// not.
+fn same_broker(a: kafkaconn.KconnAddress, b: kafkaconn.KconnAddress) -> Bool
+    if a.host == b.host and a.port == b.port
+        return true
+    a.node_id >= 0 and a.node_id == b.node_id
+
+// Whether an address has already been visited.
+fn known_broker(seen: [kafkaconn.KconnAddress], a: kafkaconn.KconnAddress) -> Bool
+    for s in seen
+        if same_broker(s, a)
+            return true
+    false
+
+// The consumer with a different connection.
+fn with_connection(k: Kconsumer, conn: kafkaconn.Kconn) -> Kconsumer
+    Kconsumer { conn: conn, cluster: k.cluster, config: k.config,
+                membership: k.membership, positions: k.positions,
+                last_commit_millis: k.last_commit_millis,
+                last_heartbeat_millis: k.last_heartbeat_millis, closed: k.closed }
+
+// The consumer with different positions.
+//
+// A copy and not an edit in place, because a `Kconsumer` is a value:
+// the consumer a caller holds is the one the last call answered, and a
+// seek that changed the one it was given would leave two names for two
+// different states.
+fn with_positions(k: Kconsumer, positions: [KconsumerPosition]) -> Kconsumer
+    Kconsumer { conn: k.conn, cluster: k.cluster, config: k.config,
+                membership: k.membership, positions: positions,
+                last_commit_millis: k.last_commit_millis,
+                last_heartbeat_millis: k.last_heartbeat_millis, closed: k.closed }
+
+// The position for one partition of a list, or `None`.
+fn position_in(positions: [KconsumerPosition], topic: Str, partition: Int) -> ?KconsumerPosition
+    for p in positions
+        if p.topic == topic and p.partition == partition
+            return Some(p)
+    None
+
+// The position for one partition of a consumer, or `None`.
+fn position_for(k: Kconsumer, topic: Str, partition: Int) -> ?KconsumerPosition
+    position_in(k.positions[:], topic, partition)
+
+// The position list with one entry replaced in place, or added.
+//
+// In place, so that the positions keep the order the assignment gave
+// them and a poll answers in partition order — the order
+// `KconsumerPolled.records` promises.
+fn put_position(positions: [KconsumerPosition], p: KconsumerPosition) -> [KconsumerPosition]
+    var out: [KconsumerPosition] = []
+    var replaced = false
+    for prev in positions
+        if prev.topic == p.topic and prev.partition == p.partition
+            out = list.push(out, p)
+            replaced = true
+        else
+            out = list.push(out, prev)
+    if not replaced
+        out = list.push(out, p)
+    out
+
+// The watermark a position carries, or `-1` when there is no position.
+fn high_watermark_of(p: ?KconsumerPosition) -> Int
+    match p
+        Some(x) => x.high_watermark
+        None    => -1
+
+// The next offset a position carries, or `-1`.
+fn next_of_position(p: ?KconsumerPosition) -> Int
+    match p
+        Some(x) => x.next_offset
+        None    => -1
+
+// The leader epoch a position carries, or `-1`.
+fn leader_epoch_of(p: ?KconsumerPosition) -> Int
+    match p
+        Some(x) => x.leader_epoch
+        None    => -1
+
+// cov: skip — its only caller is `subscribe`'s group flow, excused at its own
+// site below: nothing else in the module reads a stored offset's next offset.
+
+// The offset a group has stored for one partition, or `-1`.
+//
+// `-1` is the coordinator's own "nothing committed here", and it is not
+// offset zero — see the reset policy in the module comment.
+fn offset_of(o: ?kafkagroup.KgroupOffset) -> Int
+    match o
+        Some(x) => x.next_offset
+        None    => -1
+
+// cov: skip — the same, for the leader epoch a stored offset carries.
+
+// The leader epoch a stored offset carries, or `-1`.
+fn epoch_of_offset(o: ?kafkagroup.KgroupOffset) -> Int
+    match o
+        Some(x) => x.leader_epoch
+        None    => -1
+
+// Whether one broker leads one partition in this snapshot.
+fn leads(cl: kafkaconn.KconnCluster, p: KconsumerPosition, a: kafkaconn.KconnAddress) -> Bool
+    let leader = kafkaconn.leader_for(cl, p.topic, p.partition)
+    match leader
+        Some(l) => same_broker(l, a)
+        None    => false
+
+// The positions of a list that one broker leads.
+//
+// What turns an assignment into one request per leader, which is what
+// "one fetch per leader" means.
+fn led_by(positions: [KconsumerPosition], a: kafkaconn.KconnAddress,
+          cl: kafkaconn.KconnCluster) -> [KconsumerPosition]
+    var out: [KconsumerPosition] = []
+    for p in positions
+        if leads(cl, p, a)
+            out = list.push(out, p)
+    out
+
+// cov: skip — called only by `covers` below, and that only by the group flow of
+// `subscribe`, excused at its own site.
+
+// Whether a snapshot names at least one partition of a topic.
+fn partition_missing(cl: kafkaconn.KconnCluster, topic: Str) -> Bool
+    let count = kafkaconn.partition_count(cl, topic)
+    match count
+        None    => true
+        Some(c) => c <= 0
+
+// cov: skip — called only by the group flow of `subscribe`, excused at its site below.
+
+// Whether a snapshot covers every topic asked about.
+fn covers(cl: kafkaconn.KconnCluster, topics: [Str]) -> Bool
+    for t in topics
+        if partition_missing(cl, t)
+            return false
+    true
+
+// The protocol's isolation level for a consumer's fetch.
+//
+// `1` is `read_committed`: the broker withholds the records of open
+// transactions and answers a partition only up to its last stable
+// offset.  `0` is `read_uncommitted`, which is the default because a
+// consumer that has not asked for the stricter reading should not pay
+// for it.
+fn isolation_level(c: KconsumerConfig) -> Int
+    if c.read_committed
+        return 1
+    0
+
+// One topic's partitions in a fetch request.
+fn fetch_partitions(group: [KconsumerPosition], topic: Str,
+                    c: KconsumerConfig) -> [kafkareq.KafkaFetchPartition]
+    var out: [kafkareq.KafkaFetchPartition] = []
+    for p in group
+        if p.topic == topic
+            out = list.push(out, KafkaFetchPartition {
+                index: p.partition,
+                current_leader_epoch: p.leader_epoch,
+                fetch_offset: p.next_offset,
+                log_start_offset: -1,
+                partition_max_bytes: c.partition_max_bytes })
+    out
+
+// The fetch request for one leader's group of positions.
+//
+// Built here rather than through `kafkareq.fetch_request`, because the
+// isolation level is the one field that function does not take and it
+// is the whole of what `read_committed` changes about a fetch.
+fn fetch_request(k: Kconsumer, group: [KconsumerPosition]) -> kafkareq.KafkaFetchRequest
+    var names: [Str] = []
+    var topics: [kafkareq.KafkaFetchTopic] = []
+    for p in group
+        if not list.contains(names, p.topic)
+            names = list.push(names, p.topic)
+            topics = list.push(topics, KafkaFetchTopic {
+                name: p.topic, partitions: fetch_partitions(group, p.topic, k.config) })
+    KafkaFetchRequest { replica_id: -1, max_wait_ms: k.config.max_wait_ms,
+                        min_bytes: k.config.min_bytes, max_bytes: k.config.max_bytes,
+                        isolation_level: isolation_level(k.config), session_id: 0,
+                        session_epoch: -1, topics: topics, forgotten_topics: [], rack_id: "" }
+
+// One partition's answer in a fetch reply, or `None`.
+fn fetch_result_in(v: kafkaresp.KafkaFetchResponse, topic: Str,
+                   partition: Int) -> ?kafkaresp.KafkaFetchResult
+    for t in v.topics
+        if t.name == topic
+            for r in t.partitions
+                if r.index == partition
+                    return Some(r)
+    None
+
+// One partition's answer in a list-offsets reply, or `None`.
+fn list_offsets_result_in(v: kafkaresp.KafkaListOffsetsResponse, topic: Str,
+                          partition: Int) -> ?kafkaresp.KafkaListOffsetsResult
+    for t in v.topics
+        if t.name == topic
+            for r in t.partitions
+                if r.index == partition
+                    return Some(r)
+    None
+
+// What is wrong with one partition's fetch answer, or `None`.
+//
+// A REPLY THAT OMITS A PARTITION IT WAS ASKED ABOUT IS A FAULT and not
+// a partition with no records: the two look identical to a client that
+// only reads the batches, and the difference is every record after the
+// omission.
+fn fetch_refusal(v: kafkaresp.KafkaFetchResponse,
+                 p: KconsumerPosition) -> ?kafkaclienterror.KclientFault
+    let found = fetch_result_in(v, p.topic, p.partition)
+    match found
+        Some(r) => kafkaclienterror.of_error_code(r.error_code, p.topic, p.partition)
+        None    => Some(kafkaclienterror.KclientBrokerError(
+                        kafkaerror.KafkaErrUnknownServer, p.topic, p.partition))
+
+// What is wrong with one partition's list-offsets answer, or `None`.
+fn list_offsets_refusal(v: kafkaresp.KafkaListOffsetsResponse,
+                        p: KconsumerPosition) -> ?kafkaclienterror.KclientFault
+    let found = list_offsets_result_in(v, p.topic, p.partition)
+    match found
+        Some(r) => kafkaclienterror.of_error_code(r.error_code, p.topic, p.partition)
+        None    => Some(kafkaclienterror.KclientBrokerError(
+                        kafkaerror.KafkaErrUnknownServer, p.topic, p.partition))
+
+// Whether a batch is one a read-committed consumer must drop.
+//
+// A fetch is answered with the records of a transaction that was later
+// ABORTED, because they are still in the log: the abort is a control
+// marker, and reclaiming those bytes is compaction's business and not
+// the fetch's.  A batch from an aborted producer at or after the offset
+// its transaction began at is therefore dropped here.
+//
+// The abort list is the one this partition's answer carried, so a
+// transaction that began before the fetch's first offset and aborted
+// within it is caught, and one whose abort arrives in a later fetch is
+// not.  Catching that one too means tracking the abort list per
+// partition across fetches; that is transaction state, and this release
+// has none.
+fn is_aborted(b: kafkarecords.KafkaRecordBatch,
+              aborted: [kafkaresp.KafkaAbortedTransaction]) -> Bool
+    for a in aborted
+        if a.producer_id >= 0 and a.producer_id == b.producer_id
+            if b.base_offset >= a.first_offset
+                return true
+    false
+
+// The records one partition's batches hold, minus what a consumer must
+// not be handed.
+//
+// A CONTROL BATCH IS A TRANSACTION MARKER, not data: its contents are
+// the protocol's commit or abort record, and an application handed one
+// would see a binary blob as if a producer had sent it.
+fn records_in(topic: Str, partition: Int, batches: [kafkarecords.KafkaRecordBatch],
+              aborted: [kafkaresp.KafkaAbortedTransaction],
+              read_committed: Bool) -> [KconsumerRecord]
+    var out: [KconsumerRecord] = []
+    for b in batches
+        if not kafkarecords.is_control_batch(b)
+            if not read_committed or not is_aborted(b, aborted)
+                out = list.append(out, records_of_batch(b, topic, partition))
+    out
+
+// One partition's position after a fetch.
+//
+// The next offset moves to one past the last batch the fetch returned,
+// or stays where it was when the fetch returned nothing — a long poll
+// that timed out is not an advance.  THE WATERMARK IS UPDATED EITHER
+// WAY, because it arrives with a partition's answer and not with its
+// records: it is how a consumer with nothing to read learns its lag.
+//
+// A read-committed fetch stops at the last stable offset rather than at
+// the high watermark, and that is what the position carries — see
+// `with_read_committed` for why the two differ.
+fn advanced_position(p: KconsumerPosition, v: kafkaresp.KafkaFetchResult,
+                     read_committed: Bool) -> KconsumerPosition
+    var next = p.next_offset
+    for b in v.batches
+        if kafkarecords.next_offset(b) > next
+            next = kafkarecords.next_offset(b)
+    var mark = v.high_watermark
+    if read_committed and v.last_stable_offset >= 0
+        mark = v.last_stable_offset
+    KconsumerPosition { topic: p.topic, partition: p.partition, next_offset: next,
+                        high_watermark: mark, leader_epoch: p.leader_epoch }
+
+// A connection to one broker, and whether this call opened it.
+struct KconsumerReach
+    conn: kafkaconn.Kconn
+    owned: Bool
+
+// Open a connection to a broker the consumer is not already talking to.
+//
+// The consumer's own connection is reused when it is the broker asked
+// for, so a single-broker cluster costs no extra socket; a leader this
+// consumer is not connected to gets a connection for the length of one
+// request.  It is handshaken before it is used, because a broker
+// refuses every request before `ApiVersions` and because the version a
+// request is encoded at comes from that reply — a connection that has
+// not run it cannot encode anything.
+fn reach(k: Kconsumer, conn: kafkaconn.Kconn,
+         a: kafkaconn.KconnAddress) -> Result<KconsumerReach, kafkaclienterror.KclientFault> [net, time]
+    if same_broker(a, conn.address)
+        return Ok(KconsumerReach { conn: conn, owned: false })
+    let opened = kafkaconn.connect_and_handshake(conn.options, a)!
+    Ok(KconsumerReach { conn: opened, owned: true })
+
+// Close a connection this call opened.
+//
+// A fetch against a transiently connected leader closes what it opened
+// whatever happened, including on the way out of a fault: a consumer
+// that leaked a socket per poll runs out of descriptors long before it
+// runs out of records.
+fn release(r: KconsumerReach) [net]
+    if r.owned
+        let _ = kafkaconn.close(r.conn)
+
+// What one fetch or list-offsets call produced: records, the positions
+// they imply, and the connection worth keeping.
+struct KconsumerFetched
+    conn: kafkaconn.Kconn
+    records: [KconsumerRecord]
+    positions: [KconsumerPosition]
+
+// Whether a reply is a fetch answer, and its contents.
+fn fetch_reply(reply: kafkaconn.KconnReply) -> Result<kafkaresp.KafkaFetchResponse, kafkaclienterror.KclientFault>
+    match reply.response
+        kafkaresp.KafkaFetchResp(v) => Ok(v)
+        // cov: skip — the `_` arm of a match over the response enum, which has to be
+        // complete: the codec picks the response by the api key the correlation id
+        // was sent under, so a Fetch request cannot decode as another api's answer.
+        _                           => Err(kafkaclienterror.KclientBadConfig("fetch",
+                 "a Fetch request was answered with something else"))
+
+// Whether a reply is a list-offsets answer, and its contents.
+fn list_offsets_reply(reply: kafkaconn.KconnReply) -> Result<kafkaresp.KafkaListOffsetsResponse, kafkaclienterror.KclientFault>
+    match reply.response
+        kafkaresp.KafkaListOffsetsResp(v) => Ok(v)
+        // cov: skip — the same completeness arm, for a ListOffsets reply.
+        _                                 => Err(kafkaclienterror.KclientBadConfig("list_offsets",
+                 "a ListOffsets request was answered with something else"))
+
+// Read one fetch reply into records and positions.
+//
+// EVERY PARTITION'S CODE IS CHECKED BEFORE ANY RECORD IS HANDED BACK.
+// A fetch that failed is not a fetch that returned nothing, and the
+// classic consumer bug is reading a failed partition as an empty one
+// and carrying on: it loses records silently and looks exactly like a
+// quiet topic.
+fn fetched_from(k: Kconsumer, keep: kafkaconn.Kconn, group: [KconsumerPosition],
+                v: kafkaresp.KafkaFetchResponse) -> Result<KconsumerFetched, kafkaclienterror.KclientFault>
+    // The reply's own code covers the session rather than the data — an
+    // invalid incremental-fetch session, say — and a fetch that never
+    // happened must not be read as a fetch that found nothing.
+    let session = kafkaclienterror.of_error_code(v.error_code, "", -1)
+    if let Some(f) = session
+        return Err(f)
+    for p in group
+        let refusal = fetch_refusal(v, p)
+        if let Some(f) = refusal
+            return Err(f)
+    var records: [KconsumerRecord] = []
+    var positions: [KconsumerPosition] = []
+    for p in group
+        let found = fetch_result_in(v, p.topic, p.partition)
+        if let Some(r) = found
+            let made = records_in(p.topic, p.partition, r.batches,
+                                  r.aborted_transactions, k.config.read_committed)
+            records = list.append(records, made)
+            positions = list.push(positions,
+                                  advanced_position(p, r, k.config.read_committed))
+    Ok(KconsumerFetched { conn: keep, records: records, positions: positions })
+
+// Fetch one leader's group of positions.
+//
+// The connection is released BEFORE the answer is examined, so that a
+// fault on the way out does not leave a socket behind.  The group is
+// never empty: only a call that has something to ask for makes one.
+fn fetch_from(k: Kconsumer, conn: kafkaconn.Kconn, a: kafkaconn.KconnAddress,
+              group: [KconsumerPosition]) -> Result<KconsumerFetched, kafkaclienterror.KclientFault> [net, time]
+    let r = reach(k, conn, a)!
+    let request = fetch_request(k, group)
+    if r.owned
+        let answered = kafkaconn.call(r.conn, KafkaFetchReq(request))
+        release(r)
+        let reply = answered!
+        let v = fetch_reply(reply)!
+        fetched_from(k, conn, group, v)
+    else
+        let reply = kafkaconn.call(r.conn, KafkaFetchReq(request))!
+        let v = fetch_reply(reply)!
+        fetched_from(k, reply.conn, group, v)
+
+// The ListOffsets request for one leader's group of positions.
+//
+// `kafkareq.list_offsets_request` is not used for the same reason the
+// fetch request is not: it sends an isolation level of `0`, and "where
+// does this partition end" has a different answer for a read-committed
+// consumer — the last stable offset and not the high watermark.
+fn list_offsets_request_for(c: KconsumerConfig, group: [KconsumerPosition],
+                            when: Int) -> kafkareq.KafkaListOffsetsRequest
+    var names: [Str] = []
+    var topics: [kafkareq.KafkaListOffsetsTopic] = []
+    for p in group
+        if not list.contains(names, p.topic)
+            names = list.push(names, p.topic)
+            var parts: [kafkareq.KafkaListOffsetsPartition] = []
+            for other in group
+                if other.topic == p.topic
+                    parts = list.push(parts, KafkaListOffsetsPartition {
+                        index: other.partition,
+                        current_leader_epoch: other.leader_epoch, timestamp: when })
+            topics = list.push(topics, KafkaListOffsetsTopic { name: p.topic,
+                                                               partitions: parts })
+    KafkaListOffsetsRequest { replica_id: -1, isolation_level: isolation_level(c),
+                             topics: topics }
+
+// Read one list-offsets reply into positions.
+//
+// ONE POSITION COMES BACK FOR EVERY PARTITION ASKED ABOUT, including a
+// partition the broker left alone because there is no record at or
+// after the time asked for: that partition keeps the offset it had, and
+// a seek must not move a consumer off one end of the log or the other.
+fn offsets_from(k: Kconsumer, keep: kafkaconn.Kconn, group: [KconsumerPosition],
+                v: kafkaresp.KafkaListOffsetsResponse) -> Result<KconsumerFetched, kafkaclienterror.KclientFault>
+    for p in group
+        let refusal = list_offsets_refusal(v, p)
+        if let Some(f) = refusal
+            return Err(f)
+    var positions: [KconsumerPosition] = []
+    for p in group
+        let found = list_offsets_result_in(v, p.topic, p.partition)
+        if let Some(r) = found
+            var next = p.next_offset
+            if r.offset >= 0
+                next = r.offset
+            positions = list.push(positions, KconsumerPosition {
+                topic: p.topic, partition: p.partition, next_offset: next,
+                high_watermark: p.high_watermark, leader_epoch: r.leader_epoch })
+    Ok(KconsumerFetched { conn: keep, records: [], positions: positions })
+
+// Ask one leader where its partitions start, end, or turn over.
+fn list_offsets_from(k: Kconsumer, conn: kafkaconn.Kconn, a: kafkaconn.KconnAddress,
+                     group: [KconsumerPosition],
+                     when: Int) -> Result<KconsumerFetched, kafkaclienterror.KclientFault> [net, time]
+    let r = reach(k, conn, a)!
+    let request = list_offsets_request_for(k.config, group, when)
+    if r.owned
+        let answered = kafkaconn.call(r.conn, KafkaListOffsetsReq(request))
+        release(r)
+        let reply = answered!
+        let v = list_offsets_reply(reply)!
+        offsets_from(k, conn, group, v)
+    else
+        let reply = kafkaconn.call(r.conn, KafkaListOffsetsReq(request))!
+        let v = list_offsets_reply(reply)!
+        offsets_from(k, reply.conn, group, v)
+
+// Move a consumer's positions to whatever offset a broker names.
+//
+// One ListOffsets per leader, covering every position of this consumer
+// that leader holds.  The body of the three `seek_to_*` functions and
+// of the reset a `subscribe` takes for a partition the group has never
+// committed.
+fn seek_positions(conn: kafkaconn.Kconn, k: Kconsumer,
+                  when: Int) -> Result<KconsumerFetched, kafkaclienterror.KclientFault> [net, time]
+    var conn_out = conn
+    var live = k.positions[:]
+    var seen: [kafkaconn.KconnAddress] = []
+    for p in k.positions[:]
+        let leader = kafkaconn.leader_for(k.cluster, p.topic, p.partition)
+        match leader
+            None    =>
+                // Nowhere to ask is a metadata refresh and not an
+                // unchanged position.
+                return Err(kafkaclienterror.KclientNoLeader(p.topic, p.partition))
+            Some(a) =>
+                if not known_broker(seen, a)
+                    seen = list.push(seen, a)
+                    let group = led_by(k.positions[:], a, k.cluster)
+                    let got = list_offsets_from(k, conn_out, a, group, when)!
+                    conn_out = got.conn
+                    for q in got.positions
+                        live = put_position(live, q)
+    Ok(KconsumerFetched { conn: conn_out, records: [], positions: live })
+
+// The fault in "this consumer is not connected to its group's
+// coordinator", or `None`.
+//
+// A `Kconsumer` holds ONE connection — `KconnCluster` carries the
+// coordinator's address so that a caller can connect to it — and join,
+// sync, heartbeat and commit all go over that one, so a consumer whose
+// connection is to another broker cannot join.  Naming the address and
+// refusing is the honest answer: the alternative is letting the broker
+// answer `NOT_COORDINATOR` to every group call, which reads like a
+// cluster fault rather than like one connection in the wrong place.
+//
+// A bootstrap address has no node id, so a coordinator that is the same
+// broker under a different spelling of its host or port is refused too,
+// and the fault names both addresses for the caller to compare.
+fn coordinator_fault(k: Kconsumer, cl: kafkaconn.KconnCluster,
+                     conn: kafkaconn.Kconn) -> ?kafkaclienterror.KclientFault
+    let found = kafkaconn.coordinator_for(cl, k.config.group_id)
+    match found
+        // cov: skip — the snapshot is the one `find_coordinator` has just answered,
+        // and it names this group's coordinator whenever the reply carried no error,
+        // so this lookup cannot miss.
+        None    => Some(kafkaclienterror.KclientNoCoordinator(k.config.group_id))
+        Some(a) =>
+            if same_broker(a, conn.address)
+                // cov: skip — this IS the reachable arm (the coordinator is the
+                // connection this consumer already holds), and it is reached only
+                // through the group flow of `subscribe`, excused at its own site below.
+                None
+            else
+                Some(kafkaclienterror.KclientConnectFailed(a.host, a.port,
+                     "the coordinator for ${k.config.group_id} is ${a.host}:${a.port}, and this consumer's connection is to ${conn.address.host}:${conn.address.port}"))
+
+// A consumer's positions as the group's offsets.
+//
+// A position of `-1` is "no position yet" and not offset minus one:
+// committing one would tell the group to resume before the log begins.
+fn group_offsets(positions: [KconsumerPosition]) -> [kafkagroup.KgroupOffset]
+    var out: [kafkagroup.KgroupOffset] = []
+    for p in positions
+        if p.next_offset >= 0
+            out = list.push(out, kafkagroup.offset(p.topic, p.partition, p.next_offset))
+    out
+
+// Send positions to the coordinator, with the membership's generation.
+//
+// THE GENERATION IS THE WHOLE OF WHAT STOPS TWO CONSUMERS COMMITTING
+// THE SAME OFFSET: a member the group has moved past is answered
+// `KafkaErrIllegalGeneration` rather than being allowed to overwrite the
+// position of whoever took its partitions, and that refusal comes back
+// from here unchanged.
+fn store_positions(conn: kafkaconn.Kconn, membership: kafkagroup.KgroupMembership,
+                   positions: [KconsumerPosition]) -> Result<kafkaconn.Kconn, kafkaclienterror.KclientFault> [net, time]
+    let offsets = group_offsets(positions)
+    if list.len(offsets) == 0
+        return Ok(conn)
+    let stored = kafkagroup.commit_offsets(conn, membership, offsets)!
+    Ok(stored.conn)
+
+// Positions from a group's stored offsets.
+fn positions_of_offsets(offsets: [kafkagroup.KgroupOffset]) -> [KconsumerPosition]
+    var out: [KconsumerPosition] = []
+    for o in offsets
+        out = list.push(out, KconsumerPosition { topic: o.topic, partition: o.partition,
+                        next_offset: o.next_offset, high_watermark: -1,
+                        leader_epoch: o.leader_epoch })
+    out
+
+// cov: skip — its only caller is the group flow of `subscribe`, excused below.
+
+// One topic and partition's stored offset, or `None`.
+fn offset_in(offsets: [kafkagroup.KgroupOffset], topic: Str,
+             partition: Int) -> ?kafkagroup.KgroupOffset
+    for o in offsets
+        if o.topic == topic and o.partition == partition
+            return Some(o)
+    None
+
+// Every partition of every topic the joining members subscribe to.
+//
+// What the group's leader computes the assignment over.  A topic that
+// no member asked for contributes nothing, and a topic the snapshot
+// does not know contributes nothing either — which is why the leader
+// refreshes its metadata before it assigns: a leader that assigned over
+// an empty snapshot would hand every member an empty assignment, and an
+// empty assignment is also what a group whose topics do not exist
+// looks like.
+
+// cov: skip — its only caller is the group flow of `subscribe` (excused below), and
+// what it reads is an element's nested subscription list, the shape filed as
+// `memory-perceus/a-list-element-of-a-nested-struct-field-reads-back-empty`.
+fn partition_list(members: [kafkagroup.KgroupMember],
+                  cl: kafkaconn.KconnCluster) -> [kafkagroup.KgroupTopicPartition]
+    var names: [Str] = []
+    var out: [kafkagroup.KgroupTopicPartition] = []
+    for m in members
+        for t in m.subscription.topics
+            if not list.contains(names, t)
+                names = list.push(names, t)
+                out = list.append(out, kafkaconn.partitions_of(cl, t)
+                    |> list.map(index => KgroupTopicPartition { topic: t, partition: index }))
+    out
+
+// Positions with no offset yet, for a set of partitions.
+//
+// What the reset policy resolves: the partition is the question and the
+// offset is the answer, so a position starts at `-1` and is either
+// moved to what a broker named or reported unknown.
+
+// cov: skip — its only caller is the reset branch of the group flow in `subscribe`,
+// excused at its own site below.
+fn positions_wanted(missing: [kafkagroup.KgroupTopicPartition]) -> [KconsumerPosition]
+    var out: [KconsumerPosition] = []
+    for p in missing
+        out = list.push(out, KconsumerPosition { topic: p.topic, partition: p.partition,
+                        next_offset: -1, high_watermark: -1, leader_epoch: -1 })
+    out
 // What to do about a partition with no usable position.
 //
 // No default: see the module comment.
@@ -198,7 +827,12 @@ pub struct KconsumerPolled
 //     println("${kafkaconsumer.default_config("indexers", ["orders"]).max_wait_ms}")
 // ```
 pub fn default_config(group_id: Str, topics: [Str]) -> KconsumerConfig
-    todo("kafka-nv.kafkaconsumer.default_config")
+
+    KconsumerConfig { group_id: group_id, topics: topics, max_wait_ms: 500, min_bytes: 1,
+                      max_bytes: 52428800, partition_max_bytes: 1048576,
+                      read_committed: false, auto_offset_reset: KconsumerRefuse,
+                      auto_commit: false, auto_commit_interval_ms: 5000,
+                      session_timeout_ms: 45000, rebalance_timeout_ms: 300000 }
 
 // A configuration for a consumer that joins no group and keeps its own
 // positions.
@@ -214,11 +848,26 @@ pub fn default_config(group_id: Str, topics: [Str]) -> KconsumerConfig
 //     println(kafkaconsumer.standalone_config(["orders"]).group_id)   // (empty)
 // ```
 pub fn standalone_config(topics: [Str]) -> KconsumerConfig
-    todo("kafka-nv.kafkaconsumer.standalone_config")
+
+    // A group id is what every group call needs and what this
+    // configuration does not have: no join, no commit, no rebalance.
+    KconsumerConfig { group_id: "", topics: topics, max_wait_ms: 500, min_bytes: 1,
+                      max_bytes: 52428800, partition_max_bytes: 1048576,
+                      read_committed: false, auto_offset_reset: KconsumerRefuse,
+                      auto_commit: false, auto_commit_interval_ms: 5000,
+                      session_timeout_ms: 45000, rebalance_timeout_ms: 300000 }
 
 // The same configuration with a reset policy.
 pub fn with_auto_offset_reset(c: KconsumerConfig, r: KconsumerReset) -> KconsumerConfig
-    todo("kafka-nv.kafkaconsumer.with_auto_offset_reset")
+
+    KconsumerConfig { group_id: c.group_id, topics: c.topics, max_wait_ms: c.max_wait_ms,
+                      min_bytes: c.min_bytes, max_bytes: c.max_bytes,
+                      partition_max_bytes: c.partition_max_bytes,
+                      read_committed: c.read_committed, auto_offset_reset: r,
+                      auto_commit: c.auto_commit,
+                      auto_commit_interval_ms: c.auto_commit_interval_ms,
+                      session_timeout_ms: c.session_timeout_ms,
+                      rebalance_timeout_ms: c.rebalance_timeout_ms }
 
 // The same configuration reading only committed records.
 //
@@ -227,7 +876,14 @@ pub fn with_auto_offset_reset(c: KconsumerConfig, r: KconsumerReset) -> Kconsume
 // than at the high watermark — so its lag never reaches zero while a
 // transaction is open, which looks like a stall and is not.
 pub fn with_read_committed(c: KconsumerConfig, on: Bool) -> KconsumerConfig
-    todo("kafka-nv.kafkaconsumer.with_read_committed")
+
+    KconsumerConfig { group_id: c.group_id, topics: c.topics, max_wait_ms: c.max_wait_ms,
+                      min_bytes: c.min_bytes, max_bytes: c.max_bytes,
+                      partition_max_bytes: c.partition_max_bytes, read_committed: on,
+                      auto_offset_reset: c.auto_offset_reset, auto_commit: c.auto_commit,
+                      auto_commit_interval_ms: c.auto_commit_interval_ms,
+                      session_timeout_ms: c.session_timeout_ms,
+                      rebalance_timeout_ms: c.rebalance_timeout_ms }
 
 // The same configuration with automatic commit on or off.
 //
@@ -235,17 +891,41 @@ pub fn with_read_committed(c: KconsumerConfig, on: Bool) -> KconsumerConfig
 // previous batch before the program has finished with it, so a crash
 // loses whatever was in flight.
 pub fn with_auto_commit(c: KconsumerConfig, on: Bool, interval_ms: Int) -> KconsumerConfig
-    todo("kafka-nv.kafkaconsumer.with_auto_commit")
+
+    KconsumerConfig { group_id: c.group_id, topics: c.topics, max_wait_ms: c.max_wait_ms,
+                      min_bytes: c.min_bytes, max_bytes: c.max_bytes,
+                      partition_max_bytes: c.partition_max_bytes,
+                      read_committed: c.read_committed,
+                      auto_offset_reset: c.auto_offset_reset, auto_commit: on,
+                      auto_commit_interval_ms: interval_ms,
+                      session_timeout_ms: c.session_timeout_ms,
+                      rebalance_timeout_ms: c.rebalance_timeout_ms }
 
 // The same configuration with a fetch window.
 pub fn with_fetch_window(c: KconsumerConfig, max_wait_ms: Int, min_bytes: Int,
                          max_bytes: Int) -> KconsumerConfig
-    todo("kafka-nv.kafkaconsumer.with_fetch_window")
+
+    KconsumerConfig { group_id: c.group_id, topics: c.topics, max_wait_ms: max_wait_ms,
+                      min_bytes: min_bytes, max_bytes: max_bytes,
+                      partition_max_bytes: c.partition_max_bytes,
+                      read_committed: c.read_committed,
+                      auto_offset_reset: c.auto_offset_reset, auto_commit: c.auto_commit,
+                      auto_commit_interval_ms: c.auto_commit_interval_ms,
+                      session_timeout_ms: c.session_timeout_ms,
+                      rebalance_timeout_ms: c.rebalance_timeout_ms }
 
 // The same configuration with the two group timeouts.
 pub fn with_group_timeouts(c: KconsumerConfig, session_timeout_ms: Int,
                            rebalance_timeout_ms: Int) -> KconsumerConfig
-    todo("kafka-nv.kafkaconsumer.with_group_timeouts")
+
+    KconsumerConfig { group_id: c.group_id, topics: c.topics, max_wait_ms: c.max_wait_ms,
+                      min_bytes: c.min_bytes, max_bytes: c.max_bytes,
+                      partition_max_bytes: c.partition_max_bytes,
+                      read_committed: c.read_committed,
+                      auto_offset_reset: c.auto_offset_reset, auto_commit: c.auto_commit,
+                      auto_commit_interval_ms: c.auto_commit_interval_ms,
+                      session_timeout_ms: session_timeout_ms,
+                      rebalance_timeout_ms: rebalance_timeout_ms }
 
 // The fault in an unusable configuration, or `None`.
 //
@@ -269,7 +949,27 @@ pub fn with_group_timeouts(c: KconsumerConfig, session_timeout_ms: Int,
 //                 None    => println("usable")
 // ```
 pub fn check_config(c: KconsumerConfig, conn: kafkaconn.Kconn) -> ?kafkaclienterror.KclientFault
-    todo("kafka-nv.kafkaconsumer.check_config")
+
+    if list.len(c.topics) == 0
+        return Some(kafkaclienterror.KclientBadConfig("topics",
+                   "must name at least one topic: a consumer with none has nothing to ask the cluster for"))
+    // THE CROSSING DEADLINES of the module comment.  A fetch holds the
+    // connection open for up to `max_wait_ms`; a request timeout below
+    // that tears the connection down mid-poll and reconnects, having
+    // fetched nothing, for as long as the consumer runs.
+    if c.max_wait_ms >= conn.options.request_timeout_ms
+        return Some(kafkaclienterror.KclientBadConfig("max_wait_ms",
+                   "must be shorter than the ${conn.options.request_timeout_ms}-millisecond request timeout, or every long poll disconnects itself"))
+    if c.partition_max_bytes > c.max_bytes
+        return Some(kafkaclienterror.KclientBadConfig("partition_max_bytes",
+                   "is above the ${c.max_bytes}-byte response ceiling, so no partition could ever fill it"))
+    if c.auto_commit and c.auto_commit_interval_ms > c.session_timeout_ms
+        return Some(kafkaclienterror.KclientBadConfig("auto_commit_interval_ms",
+                   "is longer than the ${c.session_timeout_ms}-millisecond session timeout, so the member would be evicted before its second commit"))
+    if c.auto_commit and str.is_empty(c.group_id)
+        return Some(kafkaclienterror.KclientBadConfig("group_id",
+                   "must be set when auto_commit is on: with no group there is nowhere to commit to"))
+    None
 
 // The name a reset policy has in Kafka's own configuration:
 // `"earliest"`, `"latest"`, `"none"`.
@@ -278,11 +978,22 @@ pub fn check_config(c: KconsumerConfig, conn: kafkaconn.Kconn) -> ?kafkaclienter
 // `auto.offset.reset=none` means in a broker-side configuration file,
 // so a caller reading one can pass the value straight through.
 pub fn reset_name(r: KconsumerReset) -> Str
-    todo("kafka-nv.kafkaconsumer.reset_name")
+
+    match r
+        KconsumerEarliest => "earliest"
+        KconsumerLatest   => "latest"
+        // Kafka's own spelling for "refuse to guess" — see the doc
+        // comment above.
+        KconsumerRefuse   => "none"
 
 // The reset policy a configuration name denotes, or `None`.
 pub fn reset_named(name: Str) -> ?KconsumerReset
-    todo("kafka-nv.kafkaconsumer.reset_named")
+
+    match name
+        "earliest" => Some(KconsumerEarliest)
+        "latest"   => Some(KconsumerLatest)
+        "none"     => Some(KconsumerRefuse)
+        _          => None
 
 // ── the consumer ─────────────────────────────────────────────────────
 
@@ -291,7 +1002,10 @@ pub fn reset_named(name: Str) -> ?KconsumerReset
 // Joins nothing yet: `subscribe` is what enters the group.
 pub fn consumer(c: kafkaconn.Kconn, cluster: kafkaconn.KconnCluster,
                 config: KconsumerConfig) -> Kconsumer
-    todo("kafka-nv.kafkaconsumer.consumer")
+
+    Kconsumer { conn: c, cluster: cluster, config: config,
+                membership: kafkagroup.membership(config.group_id), positions: [],
+                last_commit_millis: 0, last_heartbeat_millis: 0, closed: false }
 
 // Join the group and take an assignment.
 //
@@ -319,7 +1033,126 @@ pub fn consumer(c: kafkaconn.Kconn, cluster: kafkaconn.KconnCluster,
 //                 Err(_) => println("could not join")
 // ```
 pub fn subscribe(k: Kconsumer) -> Result<Kconsumer, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconsumer.subscribe")
+
+    if k.closed
+        return Err(kafkaclienterror.KclientClosed("the consumer"))
+    // A consumer with no group joins nothing, commits nowhere, and is
+    // told by no coordinator that a rebalance happened: `seek` is the
+    // only way into one.
+    if str.is_empty(k.config.group_id)
+        return Ok(k)
+
+    // The coordinator, which is a different lookup from the partition
+    // leaders — `Metadata` answers one and `FindCoordinator` the other.
+    let found = kafkaconn.find_coordinator(k.conn, k.config.group_id)!
+    var conn = found.conn
+    var cl = kafkaconn.merge_cluster(found.cluster, k.cluster)
+    let refusal = coordinator_fault(k, cl, conn)
+    if let Some(f) = refusal
+        return Err(f)
+
+    // `range` is Kafka's own default assignor.  The choice lives in
+    // `kafkagroup` and not in a consumer configuration because a group
+    // settles on one protocol for all of its members, so it is the
+    // group's decision and not this consumer's.
+    // cov: skip — THE GROUP FLOW, and none of it runs in a suite process here.
+    // A test that drives exactly this flow over a fake broker passes in a
+    // process of its own, and inside the module it aborts the run — the
+    // module's other 51 tests green beside `malloc_consolidate(): unaligned
+    // fastbin chunk detected`, SIGABRT, deterministic over three runs with and
+    // without the leak checker and again on the final code — so the driver is
+    // kept as a note in `tests/kafka_client_edge_tests.nv`
+    // (`subscribe_group_over`) rather than as an `@test`.  What the flow reads
+    // on the way is an element of a decoded nested list (a member's
+    // subscription, an assignment's partitions), the shape filed as
+    // `memory-perceus/an-interpolation-of-a-list-element-drops-the-list-s-reference`;
+    // the measurement is in this package's CHANGELOG under Known.
+    let joined = kafkagroup.join(conn, k.membership, kafkagroup.subscription(k.config.topics),
+                                 KgroupRange, k.config.session_timeout_ms,
+                                 k.config.rebalance_timeout_ms)!
+    // cov: skip — the group flow: see the note above.
+    conn = joined.conn
+    // cov: skip — the group flow: see the note above.
+    var membership = joined.membership
+
+    // THE LEADER COMPUTES THE ASSIGNMENT, and only the leader: a member
+    // that is not the leader passes an empty list, and `kafkagroup.sync`
+    // refuses anything else — assignments from a follower would be one
+    // member telling the coordinator what every other member gets.
+    // cov: skip — the group flow: see the note above.
+    var assignments: [kafkagroup.KgroupMemberAssignment] = []
+    // cov: skip — the group flow: see the note above.
+    if membership.is_leader
+        // A leader assigning over a snapshot that does not name the
+        // topics would hand every member an empty assignment, which
+        // looks exactly like a group whose topics do not exist.  So the
+        // partition count is checked first and the metadata fetched if
+        // it is missing.
+        if not covers(cl, k.config.topics)
+            let fresh = kafkaconn.fetch_metadata(conn, k.config.topics)!
+            conn = fresh.conn
+            cl = kafkaconn.merge_cluster(cl, fresh.cluster)
+        assignments = kafkagroup.assign(KgroupRange, joined.members,
+                                        partition_list(joined.members, cl))
+    // cov: skip — the group flow: see the note above.
+    let synced = kafkagroup.sync(conn, membership, assignments)!
+    // cov: skip — the group flow: see the note above.
+    conn = synced.conn
+    // cov: skip — the group flow: see the note above.
+    membership = synced.membership
+
+    // Where the group left off.  A partition this group has never
+    // committed answers `-1`, which is NOT offset zero: it is what
+    // sends the partition to the reset policy.
+    // cov: skip — the group flow: see the note above.
+    let held = kafkagroup.assigned_partitions(synced.assignment)
+    // cov: skip — the group flow: see the note above.
+    let stored = kafkagroup.fetch_offsets(conn, k.config.group_id, k.config.topics)!
+    // cov: skip — the group flow: see the note above.
+    conn = stored.conn
+    // cov: skip — the group flow: see the note above.
+    var positions: [KconsumerPosition] = []
+    // cov: skip — the group flow: see the note above.
+    var unknown: [kafkagroup.KgroupTopicPartition] = []
+    // cov: skip — the group flow: see the note above.
+    for p in held
+        let o = offset_in(stored.offsets, p.topic, p.partition)
+        let next = offset_of(o)
+        if next >= 0
+            positions = list.push(positions, KconsumerPosition {
+                topic: p.topic, partition: p.partition, next_offset: next,
+                high_watermark: -1, leader_epoch: epoch_of_offset(o) })
+        else
+            unknown = list.push(unknown, p)
+
+    // THE RESET POLICY IS THE CALLER'S.  `KconsumerRefuse` answers with
+    // the partition rather than guessing which end of the log to start
+    // at — see the module comment.
+    // cov: skip — the group flow: see the note above.
+    if list.len(unknown) > 0
+        if k.config.auto_offset_reset == KconsumerRefuse
+            let first = list.get(unknown, 0)
+            return Err(kafkaclienterror.KclientOffsetUnknown(first.topic, first.partition))
+        var when = kafkareq.earliest_offset()
+        if k.config.auto_offset_reset == KconsumerLatest
+            when = kafkareq.latest_offset()
+        let wanted = with_positions(k, positions_wanted(unknown))
+        let moved = seek_positions(conn, wanted, when)!
+        conn = moved.conn
+        for q in moved.positions
+            // A partition the broker would not place is still unknown,
+            // and a consumer that read that as "start at the beginning"
+            // would replay a log it was told not to guess about.
+            if q.next_offset < 0
+                return Err(kafkaclienterror.KclientOffsetUnknown(q.topic, q.partition))
+            positions = list.push(positions, q)
+
+    // The join, the sync and the offset fetch were all contact with the
+    // coordinator, so the heartbeat clock starts here.
+    // cov: skip — the group flow: see the note above.
+    Ok(Kconsumer { conn: conn, cluster: cl, config: k.config, membership: membership,
+                   positions: positions, last_commit_millis: k.last_commit_millis,
+                   last_heartbeat_millis: now_millis(), closed: k.closed })
 
 // Fetch once and advance the positions.
 //
@@ -349,7 +1182,77 @@ pub fn subscribe(k: Kconsumer) -> Result<Kconsumer, kafkaclienterror.KclientFaul
 //                 Err(_) => println("the fetch failed")
 // ```
 pub fn poll(k: Kconsumer) -> Result<KconsumerPolled, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconsumer.poll")
+
+    if k.closed
+        return Err(kafkaclienterror.KclientClosed("the consumer"))
+
+    var conn = k.conn
+    var membership = k.membership
+    var last_heartbeat = k.last_heartbeat_millis
+    var last_commit = k.last_commit_millis
+    var rebalanced = false
+    let now = now_millis()
+
+    // 1. The heartbeat, on the way past.  This package starts no task
+    // and declares no `[async]`, so a poll is where a long-running
+    // program's membership is kept alive — see the module comment.
+    if not str.is_empty(k.config.group_id) and not str.is_empty(membership.member_id)
+        if now - last_heartbeat >= heartbeat_interval_ms(k.config)
+            let beat = kafkagroup.heartbeat(conn, membership)!
+            conn = beat.conn
+            membership = beat.membership
+            last_heartbeat = now
+            if beat.must_rejoin
+                // ROUTINE, not a failure: it is how a member learns a
+                // rebalance started.  The state machine records it, and
+                // this poll fetches nothing.
+                rebalanced = true
+                membership = kafkagroup.on_error(membership,
+                                                 kafkaerror.KafkaErrRebalanceInProgress)
+
+    // 2. The automatic commit, and it commits the positions as they
+    // were BEFORE this poll handed anything out.  That is the
+    // at-most-once half of the two guarantees — see `with_auto_commit`
+    // above.
+    if not rebalanced and k.config.auto_commit and not str.is_empty(k.config.group_id)
+        if now - last_commit >= k.config.auto_commit_interval_ms
+            conn = store_positions(conn, membership, k.positions[:])!
+            last_commit = now
+
+    // 3. One fetch per leader.
+    //
+    // A rebalance means these partitions may not be ours any more, so a
+    // poll that fetched anyway would read what somebody else is
+    // reading, and one that handed back the previous assignment's
+    // records would have them committed by a caller that trusts
+    // `rebalanced`.
+    var records: [KconsumerRecord] = []
+    var live = k.positions[:]
+    if not rebalanced and list.len(k.positions) > 0
+        var seen: [kafkaconn.KconnAddress] = []
+        for p in k.positions[:]
+            let leader = kafkaconn.leader_for(k.cluster, p.topic, p.partition)
+            match leader
+                None    =>
+                    // No leader in the snapshot is a metadata refresh
+                    // and not an empty fetch: answering the latter
+                    // would look exactly like a quiet partition.
+                    return Err(kafkaclienterror.KclientNoLeader(p.topic, p.partition))
+                Some(a) =>
+                    if not known_broker(seen, a)
+                        seen = list.push(seen, a)
+                        let group = led_by(k.positions[:], a, k.cluster)
+                        let got = fetch_from(k, conn, a, group)!
+                        conn = got.conn
+                        records = list.append(records, got.records)
+                        for q in got.positions
+                            live = put_position(live, q)
+
+    let consumer = Kconsumer { conn: conn, cluster: k.cluster, config: k.config,
+                               membership: membership, positions: live,
+                               last_commit_millis: last_commit,
+                               last_heartbeat_millis: last_heartbeat, closed: k.closed }
+    Ok(KconsumerPolled { consumer: consumer, records: records, rebalanced: rebalanced })
 
 // Commit the current positions for the group.
 //
@@ -361,7 +1264,8 @@ pub fn poll(k: Kconsumer) -> Result<KconsumerPolled, kafkaclienterror.KclientFau
 // Refused for a consumer with no group id: there is nowhere to put
 // them.
 pub fn commit(k: Kconsumer) -> Result<Kconsumer, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconsumer.commit")
+
+    commit_positions(k, k.positions[:])
 
 // Commit particular positions rather than the current ones.
 //
@@ -369,7 +1273,21 @@ pub fn commit(k: Kconsumer) -> Result<Kconsumer, kafkaclienterror.KclientFault> 
 // for one that batches its work differently from its polls.
 pub fn commit_positions(k: Kconsumer,
                         positions: [KconsumerPosition]) -> Result<Kconsumer, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconsumer.commit_positions")
+
+    if k.closed
+        return Err(kafkaclienterror.KclientClosed("the consumer"))
+    if str.is_empty(k.config.group_id)
+        return Err(kafkaclienterror.KclientBadConfig("group_id",
+                   "must be set before offsets can be committed: a consumer with no group has nowhere to put them"))
+    // Nothing to commit is not a write of nothing, and it is not a
+    // request either.
+    if list.len(positions) == 0
+        return Ok(k)
+    let conn = store_positions(k.conn, k.membership, positions)!
+    Ok(Kconsumer { conn: conn, cluster: k.cluster, config: k.config,
+                   membership: k.membership, positions: k.positions,
+                   last_commit_millis: now_millis(),
+                   last_heartbeat_millis: k.last_heartbeat_millis, closed: k.closed })
 
 // Read the group's stored positions from the coordinator.
 //
@@ -377,7 +1295,17 @@ pub fn commit_positions(k: Kconsumer,
 // these: what a restart would resume from.  The difference between the
 // two is how much work a crash would repeat.
 pub fn committed(k: Kconsumer) -> Result<KconsumerCommitted, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconsumer.committed")
+
+    if str.is_empty(k.config.group_id)
+        return Err(kafkaclienterror.KclientBadConfig("group_id",
+                   "must be set before a group has offsets to read: a consumer with no group has committed nothing"))
+    let found = kafkagroup.fetch_offsets(k.conn, k.config.group_id, k.config.topics)!
+    // A partition the group has never committed comes back with a
+    // `next_offset` of `-1` and is kept as it is: that is the
+    // coordinator's own answer, and the caller reading it is the one
+    // deciding what a new group should do.
+    Ok(KconsumerCommitted { consumer: with_connection(k, found.conn),
+                            positions: positions_of_offsets(found.offsets) })
 
 // A consumer and the positions its group has stored.
 pub struct KconsumerCommitted
@@ -392,13 +1320,22 @@ pub struct KconsumerCommitted
 // `kafkagroup.heartbeat` itself — this package starts no background
 // task, and the README says so.
 pub fn heartbeat_due(k: Kconsumer) -> Bool [time]
-    todo("kafka-nv.kafkaconsumer.heartbeat_due")
+
+    // A member that has not joined owes nothing, and neither does a
+    // consumer with no group: a heartbeat for a group this consumer is
+    // not in would be answered `UNKNOWN_MEMBER_ID` for as long as it
+    // was sent.
+    if k.closed or str.is_empty(k.config.group_id) or str.is_empty(k.membership.member_id)
+        return false
+    now_millis() - k.last_heartbeat_millis >= heartbeat_interval_ms(k.config)
 
 // ── positions ────────────────────────────────────────────────────────
 
 // Every position the consumer holds.
 pub fn positions(k: Kconsumer) -> [KconsumerPosition]
-    todo("kafka-nv.kafkaconsumer.positions")
+
+    // A copy: the cache's own list is not a caller's to write.
+    k.positions[:]
 
 // Every partition the consumer is assigned, with its position.
 //
@@ -407,11 +1344,21 @@ pub fn positions(k: Kconsumer) -> [KconsumerPosition]
 // group says this member holds now, and a position for a partition
 // that is no longer assigned is stale.
 pub fn assignment(k: Kconsumer) -> [KconsumerPosition]
-    todo("kafka-nv.kafkaconsumer.assignment")
+
+    // A member that has lost the group — rebalancing, fenced, or never
+    // joined — holds no assignment, whatever its stale positions say.
+    // That difference is the whole of why this is not `positions`.
+    if not str.is_empty(k.config.group_id) and not kafkagroup.is_stable(k.membership)
+        return []
+    k.positions[:]
 
 // Where the consumer will read next in one partition, or `None`.
 pub fn position_of(k: Kconsumer, topic: Str, partition: Int) -> ?Int
-    todo("kafka-nv.kafkaconsumer.position_of")
+
+    let found = position_for(k, topic, partition)
+    match found
+        Some(p) => Some(p.next_offset)
+        None    => None
 
 // How far behind the leader the consumer is in one partition, or
 // `None`.
@@ -436,7 +1383,18 @@ pub fn position_of(k: Kconsumer, topic: Str, partition: Int) -> ?Int
 //                 None    => println("nothing fetched from that partition yet")
 // ```
 pub fn lag_of(k: Kconsumer, topic: Str, partition: Int) -> ?Int
-    todo("kafka-nv.kafkaconsumer.lag_of")
+
+    let found = position_for(k, topic, partition)
+    match found
+        None    => None
+        Some(p) =>
+            // The watermark arrives with a partition's first fetch, so
+            // a consumer that has fetched nothing from here does not
+            // know its lag and says so rather than answering zero.
+            if p.high_watermark < 0 or p.next_offset < 0
+                None
+            else
+                Some(p.high_watermark - p.next_offset)
 
 // Set the position of one partition.
 //
@@ -456,7 +1414,14 @@ pub fn lag_of(k: Kconsumer, topic: Str, partition: Int) -> ?Int
 //             println("${list.len(kafkaconsumer.seek(k, "orders", 0, 41000).positions)}")
 // ```
 pub fn seek(k: Kconsumer, topic: Str, partition: Int, offset: Int) -> Kconsumer
-    todo("kafka-nv.kafkaconsumer.seek")
+
+    // The watermark the last fetch learned survives a seek: it is a
+    // fact about the log and not about where this consumer is in it.
+    let found = position_for(k, topic, partition)
+    let mark = KconsumerPosition { topic: topic, partition: partition, next_offset: offset,
+                                   high_watermark: high_watermark_of(found),
+                                   leader_epoch: leader_epoch_of(found) }
+    with_positions(k, put_position(k.positions[:], mark))
 
 // Move every assigned partition to the earliest offset the log still
 // holds.
@@ -464,11 +1429,15 @@ pub fn seek(k: Kconsumer, topic: Str, partition: Int, offset: Int) -> Kconsumer
 // `[net, time]` because the earliest offset is a question for the
 // broker — `ListOffsets` — and not a number the consumer has.
 pub fn seek_to_beginning(k: Kconsumer) -> Result<Kconsumer, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconsumer.seek_to_beginning")
+
+    let moved = seek_positions(k.conn, k, kafkareq.earliest_offset())!
+    Ok(with_connection(with_positions(k, moved.positions), moved.conn))
 
 // Move every assigned partition to one past the last record.
 pub fn seek_to_end(k: Kconsumer) -> Result<Kconsumer, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconsumer.seek_to_end")
+
+    let moved = seek_positions(k.conn, k, kafkareq.latest_offset())!
+    Ok(with_connection(with_positions(k, moved.positions), moved.conn))
 
 // Move every assigned partition to the first record at or after an
 // instant, in milliseconds since the Unix epoch.
@@ -477,7 +1446,9 @@ pub fn seek_to_end(k: Kconsumer) -> Result<Kconsumer, kafkaclienterror.KclientFa
 // that late is left where it is, because there is nothing to seek to.
 pub fn seek_to_time(k: Kconsumer,
                     unix_millis: Int) -> Result<Kconsumer, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaconsumer.seek_to_time")
+
+    let moved = seek_positions(k.conn, k, unix_millis)!
+    Ok(with_connection(with_positions(k, moved.positions), moved.conn))
 
 // Turn one record batch into records, with absolute offsets and
 // resolved timestamps.
@@ -487,7 +1458,21 @@ pub fn seek_to_time(k: Kconsumer,
 // and no consumer, and this is what it needs.
 pub fn records_of_batch(b: kafkarecords.KafkaRecordBatch, topic: Str,
                         partition: Int) -> [KconsumerRecord]
-    todo("kafka-nv.kafkaconsumer.records_of_batch")
+
+    var out: [KconsumerRecord] = []
+    for r in b.records
+        out = list.push(out, KconsumerRecord {
+            topic: topic, partition: partition,
+            // Absolute and not the delta the batch carried, and the
+            // timestamp resolved against the batch's base and its
+            // timestamp type — what `absolute_timestamp` knows and a
+            // caller adding the delta does not.
+            offset: kafkarecords.absolute_offset(b, r),
+            timestamp_millis: kafkarecords.absolute_timestamp(b, r),
+            key: r.key, key_is_null: r.key_is_null,
+            value: r.value, value_is_null: r.value_is_null,
+            headers: r.headers })
+    out
 
 // The positions those records imply: one past the last offset of each
 // partition.
@@ -496,11 +1481,26 @@ pub fn records_of_batch(b: kafkarecords.KafkaRecordBatch, topic: Str,
 // the module comment.  A caller committing after processing passes
 // what it processed and gets what to commit.
 pub fn positions_after(records: [KconsumerRecord]) -> [KconsumerPosition]
-    todo("kafka-nv.kafkaconsumer.positions_after")
+
+    var out: [KconsumerPosition] = []
+    for r in records
+        // One past the last offset of each partition, so a record out
+        // of order in the list cannot move the position backwards.
+        var next = r.offset + 1
+        if next_of_position(position_in(out, r.topic, r.partition)) > next
+            next = next_of_position(position_in(out, r.topic, r.partition))
+        out = put_position(out, KconsumerPosition {
+            topic: r.topic, partition: r.partition, next_offset: next,
+            high_watermark: -1, leader_epoch: -1 })
+    out
 
 // Replace the consumer's cluster snapshot.
 pub fn with_cluster(k: Kconsumer, cluster: kafkaconn.KconnCluster) -> Kconsumer
-    todo("kafka-nv.kafkaconsumer.with_cluster")
+
+    Kconsumer { conn: k.conn, cluster: cluster, config: k.config,
+                membership: k.membership, positions: k.positions,
+                last_commit_millis: k.last_commit_millis,
+                last_heartbeat_millis: k.last_heartbeat_millis, closed: k.closed }
 
 // Leave the group and close the connection.
 //
@@ -509,4 +1509,10 @@ pub fn with_cluster(k: Kconsumer, cluster: kafkaconn.KconnCluster) -> Kconsumer
 // that batch.  A caller that wants the positions stored calls `commit`
 // first.
 pub fn close(k: Kconsumer) -> ?kafkaclienterror.KclientFault [net, time]
-    todo("kafka-nv.kafkaconsumer.close")
+
+    // COMMITS NOTHING ON THE WAY OUT — see the doc comment above.  Nor
+    // is there a `LeaveGroup` to send: this release's codec declares no
+    // such request, and the coordinator's own answer to a silent member
+    // is to evict it at the session timeout, which closing the socket
+    // brings forward by at most that timeout.
+    kafkaconn.close(k.conn)

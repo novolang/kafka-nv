@@ -1,13 +1,11 @@
 // kafkaadmin.nv — what a broker will tell you about itself, and the
 // three things this release cannot ask it to do.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE READS WORK AND THE WRITES DO NOT, AND THAT IS STATED HERE RATHER
 // THAN DISCOVERED.  Describing a cluster, listing topics, reading a
 // partition's ends and reading a group's committed offsets are all
 // answered by `Metadata`, `ListOffsets` and `OffsetFetch`, which
-// kafka-codec-nv 0.0.1 encodes.  Creating a topic, deleting one and
+// kafka-codec-nv encodes.  Creating a topic, deleting one and
 // adding partitions are `CreateTopics`, `DeleteTopics` and
 // `CreatePartitions`, which it does not.  Those three are declared
 // here, with their signatures, and every one of them answers
@@ -35,10 +33,388 @@
 // dashboard useless on the day it is turned on.  `KadminGroupOffset`
 // carries `has_committed` for that reason.
 
+use std.time
 use kafkaclienterror
 use kafkaconn
+use kafkaerror
 use kafkagroup
+use kafkareq
+use kafkaresp
 
+// ── private helpers ──────────────────────────────────────────────────
+
+// The refusal every write in this module answers.
+//
+// The API key is named, because "not supported" without one leaves a
+// caller with nothing to look up and nothing to wait for.
+fn not_supported(what: Str, key: Str, detail: Str) -> kafkaclienterror.KclientFault
+    kafkaclienterror.KclientNotSupported(what,
+        "kafka-codec-nv does not encode ${key}${detail}")
+
+// A connection to one broker, and whether this call opened it.
+struct KadminReach
+    conn: kafkaconn.Kconn
+    owned: Bool
+
+// Whether two addresses are the same broker.
+//
+// Same host and port first, because that is what a socket is opened to;
+// then the node id, which a snapshot knows and a bootstrap address does
+// not.
+fn same_broker(a: kafkaconn.KconnAddress, b: kafkaconn.KconnAddress) -> Bool
+    if a.host == b.host and a.port == b.port
+        return true
+    a.node_id >= 0 and a.node_id == b.node_id
+
+// Open a connection to a broker this call is not already talking to.
+//
+// The connection given is reused when it is the broker asked for; a
+// different broker gets a connection for the length of one request.
+// Handshaken, because a broker refuses every request before
+// `ApiVersions` and because the version a request is encoded at comes
+// from that reply.  A report is one request to each broker it covers,
+// and a tool that measures a cluster should not need a connection pool
+// built for it.
+fn reach(c: kafkaconn.Kconn,
+         a: kafkaconn.KconnAddress) -> Result<KadminReach, kafkaclienterror.KclientFault> [net, time]
+    if same_broker(a, c.address)
+        return Ok(KadminReach { conn: c, owned: false })
+    let opened = kafkaconn.connect_and_handshake(c.options, a)!
+    Ok(KadminReach { conn: opened, owned: true })
+
+// Close a connection this call opened.
+fn release(r: KadminReach) [net]
+    if r.owned
+        let _ = kafkaconn.close(r.conn)
+
+// A connection and a metadata reply.
+struct KadminMeta
+    conn: kafkaconn.Kconn
+    response: kafkaresp.KafkaMetadataResponse
+
+// Whether a reply is a metadata answer, and its contents.
+fn metadata_reply(response: kafkaresp.KafkaResponse) -> Result<kafkaresp.KafkaMetadataResponse, kafkaclienterror.KclientFault>
+    match response
+        kafkaresp.KafkaMetadataResp(v) => Ok(v)
+        // cov: skip — the `_` arm of a match over the response enum, which has to be
+        // complete: the codec picks the response by the api key the correlation id was
+        // sent under, so a Metadata request cannot decode as another api's answer.
+        _                              => Err(kafkaclienterror.KclientBadConfig("metadata",
+                 "a Metadata request was answered with something else"))
+
+// Ask one broker for the metadata of some topics, or of all of them.
+//
+// An empty topic list asks for every topic in the cluster, which is the
+// protocol's null-topics form.  The reply is kept whole rather than
+// squeezed into `KconnCluster`: a report wants each broker's rack, each
+// topic's id and internal flag, and each partition's offline replicas,
+// and a client's cache of where records live has no use for any of
+// them.
+fn metadata_of(c: kafkaconn.Kconn,
+               topics: [Str]) -> Result<KadminMeta, kafkaclienterror.KclientFault> [net, time]
+    let request = if list.len(topics) == 0
+        KafkaMetadataReq(kafkareq.metadata_for_all_topics())
+    else
+        KafkaMetadataReq(kafkareq.metadata_request(topics))
+    let outcome = kafkaconn.call(c, request)!
+    let v = metadata_reply(outcome.response)!
+    Ok(KadminMeta { conn: outcome.conn, response: v })
+
+// The first topic code a reply refused with, or `None`.
+//
+// A TOPIC THAT COULD NOT BE DESCRIBED IS NOT A TOPIC WITH NO
+// PARTITIONS: the two would look the same in a report built by
+// skipping the failures, and the second one is what an operator reads
+// "healthy" from.
+fn refused_topic(topics: [kafkaresp.KafkaTopicInfo]) -> ?kafkaclienterror.KclientFault
+    for t in topics
+        if t.error_code != kafkaerror.KafkaErrNone
+            return Some(kafkaclienterror.KclientBrokerError(t.error_code, t.name, -1))
+    None
+
+// The first requested topic the reply does not name, or `None`.
+fn missing_named(topics: [kafkaresp.KafkaTopicInfo],
+                 wanted: [Str]) -> ?kafkaclienterror.KclientFault
+    for w in wanted
+        var seen = false
+        for t in topics
+            if t.name == w
+                seen = true
+        if not seen
+            return Some(kafkaclienterror.KclientBrokerError(
+                        kafkaerror.KafkaErrUnknownServer, w, -1))
+    None
+
+// A broker, as a report shows it.
+fn broker_report(b: kafkaresp.KafkaBrokerInfo, controller_id: Int) -> KadminBroker
+    KadminBroker { node_id: b.node_id, host: b.host, port: b.port, rack: b.rack,
+                   is_controller: b.node_id == controller_id }
+
+// A partition, as a report shows it.
+fn partition_report(p: kafkaresp.KafkaPartitionInfo) -> KadminPartition
+    KadminPartition { index: p.index, leader_id: p.leader_id,
+                      replica_nodes: p.replica_nodes, in_sync_nodes: p.isr_nodes,
+                      offline_nodes: p.offline_replicas }
+
+// A topic, as a report shows it.
+fn topic_report(t: kafkaresp.KafkaTopicInfo) -> KadminTopic
+    let parts: [KadminPartition] = t.partitions |> list.map(p => partition_report(p))
+    KadminTopic { name: t.name, topic_id: t.topic_id, is_internal: t.is_internal,
+                  partitions: parts }
+
+// The named topics of a reply, or every topic in it.
+fn topics_of(v: kafkaresp.KafkaMetadataResponse, wanted: [Str]) -> [KadminTopic]
+    var out: [KadminTopic] = []
+    for t in v.topics
+        if list.len(wanted) == 0 or list.contains(wanted, t.name)
+            out = list.push(out, topic_report(t))
+    out
+
+// Every topic name in a reply, in the reply's order.
+fn names_of(v: kafkaresp.KafkaMetadataResponse) -> [Str]
+    let out: [Str] = v.topics |> list.map(t => t.name)
+    out
+
+// A whole reply as a cluster description.
+//
+// The controller is marked by comparing each broker's id with the
+// reply's, rather than being assumed to be the first entry: a broker
+// list has no order the protocol promises.
+fn cluster_of(v: kafkaresp.KafkaMetadataResponse) -> KadminCluster
+    let brokers: [KadminBroker] = v.brokers |> list.map(b => broker_report(b, v.controller_id))
+    let topics: [KadminTopic] = v.topics |> list.map(t => topic_report(t))
+    KadminCluster { cluster_id: v.cluster_id, controller_id: v.controller_id,
+                    brokers: brokers, topics: topics }
+
+// Where one broker is, from a node id.
+fn address_of_broker(brokers: [kafkaresp.KafkaBrokerInfo], node_id: Int) -> ?kafkaconn.KconnAddress
+    for b in brokers
+        if b.node_id == node_id
+            // A qualified struct literal is a parse error in 0.20.2
+            // (see CHANGELOG), so the type is named unqualified: the
+            // `use kafkaconn` above is what puts it in scope.
+            return Some(KconnAddress { host: b.host, port: b.port,
+                                       node_id: b.node_id })
+    None
+
+// One broker's share of a topic's partitions.
+struct KadminLed
+    address: kafkaconn.KconnAddress
+    partitions: [Int]
+
+// The same leaders with one more partition against an address.
+fn with_partition(leds: [KadminLed], a: kafkaconn.KconnAddress, index: Int) -> [KadminLed]
+    var out: [KadminLed] = []
+    var replaced = false
+    for l in leds
+        if same_broker(l.address, a)
+            out = list.push(out, KadminLed { address: l.address,
+                                             partitions: list.push(list.clone(l.partitions),
+                                                                   index) })
+            replaced = true
+        else
+            out = list.push(out, l)
+    if not replaced
+        out = list.push(out, KadminLed { address: a, partitions: [index] })
+    out
+
+// Which broker to ask for each partition of a topic, from a metadata
+// reply.
+//
+// A partition with no leader, a leader whose node id is not in the
+// broker list, and a partition the reply refused with a code are all
+// faults rather than partitions left out of the report.
+fn led_plan(v: kafkaresp.KafkaMetadataResponse,
+            topic: Str) -> Result<[KadminLed], kafkaclienterror.KclientFault>
+    var out: [KadminLed] = []
+    for t in v.topics
+        if t.name == topic
+            for p in t.partitions
+                if p.error_code != kafkaerror.KafkaErrNone
+                    return Err(kafkaclienterror.KclientBrokerError(
+                               p.error_code, topic, p.index))
+                if p.leader_id < 0
+                    return Err(kafkaclienterror.KclientNoLeader(topic, p.index))
+                let where = address_of_broker(v.brokers, p.leader_id)
+                match where
+                    None    =>
+                        return Err(kafkaclienterror.KclientBrokerError(
+                                       kafkaerror.KafkaErrUnknownServer, topic, p.index))
+                    Some(a) =>
+                        out = with_partition(out, a, p.index)
+    if list.len(out) == 0
+        // A topic the reply names with no partitions at all is not a
+        // topic with nothing in it: it is a reply with nothing to ask,
+        // and a report that answered "no partitions" for it would look
+        // like an empty topic.
+        return Err(kafkaclienterror.KclientBrokerError(
+                   kafkaerror.KafkaErrUnknownServer, topic, -1))
+    Ok(out)
+
+// A connection and the leaders of one topic.
+struct KadminPlanned
+    conn: kafkaconn.Kconn
+    leaders: [KadminLed]
+
+// The leader plan for a topic, and the connection it was read over.
+fn plan_for(c: kafkaconn.Kconn,
+            topic: Str) -> Result<KadminPlanned, kafkaclienterror.KclientFault> [net, time]
+    let got = metadata_of(c, [topic])!
+    let refusal = refused_topic(got.response.topics)
+    if let Some(f) = refusal
+        return Err(f)
+    let missing = missing_named(got.response.topics, [topic])
+    if let Some(f) = missing
+        return Err(f)
+    let leaders = led_plan(got.response, topic)!
+    Ok(KadminPlanned { conn: got.conn, leaders: leaders })
+
+// A connection and some partition offsets.
+struct KadminAsked
+    conn: kafkaconn.Kconn
+    offsets: [KadminPartitionOffset]
+
+// The ListOffsets request for one leader's partitions.
+fn list_offsets_for(topic: Str, partitions: [Int], when: Int) -> kafkareq.KafkaListOffsetsRequest
+    var parts: [kafkareq.KafkaListOffsetsPartition] = []
+    for index in partitions
+        parts = list.push(parts, KafkaListOffsetsPartition {
+            index: index,
+            // A report does not track leader epochs, and `-1` is the
+            // protocol's "I have none".
+            current_leader_epoch: -1, timestamp: when })
+    var topics: [kafkareq.KafkaListOffsetsTopic] = []
+    topics = list.push(topics, KafkaListOffsetsTopic { name: topic, partitions: parts })
+    kafkareq.list_offsets_request(topics)
+
+// One partition's answer in a list-offsets reply, or `None`.
+fn list_offsets_result_in(v: kafkaresp.KafkaListOffsetsResponse, topic: Str,
+                          partition: Int) -> ?kafkaresp.KafkaListOffsetsResult
+    for t in v.topics
+        if t.name == topic
+            for r in t.partitions
+                if r.index == partition
+                    return Some(r)
+    None
+
+// Whether a reply is a list-offsets answer, and its contents.
+fn list_offsets_reply(response: kafkaresp.KafkaResponse) -> Result<kafkaresp.KafkaListOffsetsResponse, kafkaclienterror.KclientFault>
+    match response
+        kafkaresp.KafkaListOffsetsResp(v) => Ok(v)
+        // cov: skip — the same completeness arm, for a ListOffsets reply.
+        _                                 => Err(kafkaclienterror.KclientBadConfig("list_offsets",
+                 "a ListOffsets request was answered with something else"))
+
+// The offsets one leader's answer holds, for the partitions asked
+// about.
+//
+// EVERY PARTITION ASKED ABOUT MUST COME BACK, and with no error code:
+// an offset report that quietly lost a partition would understate a
+// topic's size, and one that read a partition's error as offset zero
+// would report a whole partition's worth of lag that does not exist.
+fn asked_from(topic: Str, partitions: [Int],
+              v: kafkaresp.KafkaListOffsetsResponse) -> Result<[KadminPartitionOffset], kafkaclienterror.KclientFault>
+    for index in partitions
+        let found = list_offsets_result_in(v, topic, index)
+        match found
+            Some(r) =>
+                if r.error_code != kafkaerror.KafkaErrNone
+                    return Err(kafkaclienterror.KclientBrokerError(r.error_code, topic, index))
+            None    =>
+                return Err(kafkaclienterror.KclientBrokerError(
+                           kafkaerror.KafkaErrUnknownServer, topic, index))
+    var out: [KadminPartitionOffset] = []
+    for index in partitions
+        let found = list_offsets_result_in(v, topic, index)
+        if let Some(r) = found
+            out = list.push(out, KadminPartitionOffset { topic: topic, partition: index,
+                            offset: r.offset, timestamp_millis: r.timestamp })
+    Ok(out)
+
+// Ask one broker where its partitions of a topic start, end, or turn
+// over.
+fn ask_leader(c: kafkaconn.Kconn, topic: Str, led: KadminLed,
+              when: Int) -> Result<KadminAsked, kafkaclienterror.KclientFault> [net, time]
+    let r = reach(c, led.address)!
+    let request = list_offsets_for(topic, led.partitions, when)
+    if r.owned
+        let answered = kafkaconn.call(r.conn, KafkaListOffsetsReq(request))
+        release(r)
+        let reply = answered!
+        let v = list_offsets_reply(reply.response)!
+        let offsets = asked_from(topic, led.partitions, v)!
+        Ok(KadminAsked { conn: c, offsets: offsets })
+    else
+        let reply = kafkaconn.call(r.conn, KafkaListOffsetsReq(request))!
+        let v = list_offsets_reply(reply.response)!
+        let offsets = asked_from(topic, led.partitions, v)!
+        Ok(KadminAsked { conn: reply.conn, offsets: offsets })
+
+// Every partition end of one topic, from the brokers that lead it.
+fn ask_offsets(c: kafkaconn.Kconn, topic: Str,
+               when: Int) -> Result<KadminAsked, kafkaclienterror.KclientFault> [net, time]
+    let planned = plan_for(c, topic)!
+    var conn = planned.conn
+    var offsets: [KadminPartitionOffset] = []
+    for led in planned.leaders
+        let one = ask_leader(conn, topic, led, when)!
+        conn = one.conn
+        offsets = list.append(offsets, one.offsets)
+    Ok(KadminAsked { conn: conn, offsets: offsets })
+
+// One partition's offset in a report, or `None`.
+fn offset_named(offsets: [KadminPartitionOffset], partition: Int) -> ?KadminPartitionOffset
+    for o in offsets
+        if o.partition == partition
+            return Some(o)
+    None
+
+// The sizes of a topic's partitions from the two ends of each.
+//
+// `latest - earliest`, per partition, and a partition whose answers do
+// not both name an offset is a fault: a size computed from a missing
+// end would be a wrong number rather than an absent one.
+fn sizes_of(topic: Str, early: [KadminPartitionOffset],
+            late: [KadminPartitionOffset]) -> Result<[KadminPartitionOffset], kafkaclienterror.KclientFault>
+    var out: [KadminPartitionOffset] = []
+    for l in late
+        let found = offset_named(early, l.partition)
+        match found
+            // cov: skip — `asked_from` refuses a reply that omits an asked partition
+            // before `sizes_of` is reached, and both ends are asked for the same
+            // partition list, so a partition `late` names is always one `early` named.
+            None    =>
+                return Err(kafkaclienterror.KclientBrokerError(
+                               kafkaerror.KafkaErrUnknownServer, topic, l.partition))
+            // The negative-offset arm below IS reachable, and the edge suite reaches it.
+            Some(e) =>
+                if e.offset < 0 or l.offset < 0
+                    return Err(kafkaclienterror.KclientBrokerError(
+                               kafkaerror.KafkaErrUnknownServer, topic, l.partition))
+                // A size is not an end and has no timestamp of its own.
+                out = list.push(out, KadminPartitionOffset { topic: topic,
+                                partition: l.partition, offset: l.offset - e.offset,
+                                timestamp_millis: -1 })
+    Ok(out)
+
+// A group's stored offsets in this module's report shape.
+fn as_admin_offsets(offsets: [kafkagroup.KgroupOffset]) -> [KadminGroupOffset]
+    var out: [KadminGroupOffset] = []
+    for o in offsets
+        out = list.push(out, KadminGroupOffset { topic: o.topic, partition: o.partition,
+                        next_offset: o.next_offset,
+                        // `-1` and not offset zero: see the module
+                        // comment.
+                        has_committed: not kafkagroup.is_uncommitted(o),
+                        metadata: o.metadata })
+    out
+
+// The reads this release can perform, which is what a menu is built
+// from.
+fn admin_reads() -> [Str]
+    ["describe_cluster", "describe_topics", "list_topics", "topic_exists",
+     "earliest_offsets", "latest_offsets", "offsets_at_time", "partition_sizes",
+     "group_offsets", "group_lag"]
 // A broker, as a report shows it.
 pub struct KadminBroker
     node_id: Int
@@ -151,7 +527,14 @@ pub struct KadminNewTopic
 //                 Err(_) => println("could not describe it")
 // ```
 pub fn describe_cluster(c: kafkaconn.Kconn) -> Result<KadminClusterReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.describe_cluster")
+
+    let got = metadata_of(c, [])!
+    let v = got.response
+    let refusal = refused_topic(v.topics)
+    if let Some(f) = refusal
+        return Err(f)
+    let described = cluster_of(v)
+    Ok(KadminClusterReply { conn: got.conn, cluster: described })
 
 // A connection and a cluster description.
 pub struct KadminClusterReply
@@ -166,7 +549,24 @@ pub struct KadminClusterReply
 // the first.
 pub fn describe_topics(c: kafkaconn.Kconn,
                        topics: [Str]) -> Result<KadminTopicsReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.describe_topics")
+
+    // An empty list is the protocol's null-topics form, which describes
+    // every topic in the cluster; `list_topics` is that request.  A
+    // caller who asked to describe nothing gets a fault rather than a
+    // cluster's worth of metadata they did not ask for.
+    if list.len(topics) == 0
+        return Err(kafkaclienterror.KclientBadConfig("topics",
+                   "must name at least one topic to describe; list_topics is the request for every topic in a cluster"))
+    let got = metadata_of(c, topics)!
+    let v = got.response
+    let refusal = refused_topic(v.topics)
+    if let Some(f) = refusal
+        return Err(f)
+    let missing = missing_named(v.topics, topics)
+    if let Some(f) = missing
+        return Err(f)
+    let described = topics_of(v, topics)
+    Ok(KadminTopicsReply { conn: got.conn, topics: described })
 
 // A connection and some topic descriptions.
 pub struct KadminTopicsReply
@@ -179,7 +579,14 @@ pub struct KadminTopicsReply
 // deciding for the caller — a tool auditing retention wants
 // `__consumer_offsets` in the list.
 pub fn list_topics(c: kafkaconn.Kconn) -> Result<KadminNamesReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.list_topics")
+
+    let got = metadata_of(c, [])!
+    let v = got.response
+    let refusal = refused_topic(v.topics)
+    if let Some(f) = refusal
+        return Err(f)
+    let names = names_of(v)
+    Ok(KadminNamesReply { conn: got.conn, names: names })
 
 // A connection and some names.
 pub struct KadminNamesReply
@@ -198,7 +605,10 @@ pub struct KadminNamesReply
 //     println("${kafkaadmin.is_internal_topic("__consumer_offsets")}")   // true
 // ```
 pub fn is_internal_topic(name: Str) -> Bool
-    todo("kafka-nv.kafkaadmin.is_internal_topic")
+
+    // The double-underscore prefix, which is the whole of the rule
+    // Kafka states for its own topics.
+    str.starts_with(name, "__")
 
 // Whether a topic exists.
 //
@@ -207,7 +617,22 @@ pub fn is_internal_topic(name: Str) -> Bool
 // to answer it.
 pub fn topic_exists(c: kafkaconn.Kconn,
                     name: Str) -> Result<KadminBoolReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.topic_exists")
+
+    let got = metadata_of(c, [name])!
+    let v = got.response
+    for t in v.topics
+        if t.error_code == kafkaerror.KafkaErrUnknownTopicOrPartition
+            return Ok(KadminBoolReply { conn: got.conn, value: false })
+        if t.error_code != kafkaerror.KafkaErrNone
+            return Err(kafkaclienterror.KclientBrokerError(t.error_code, name, -1))
+        if t.name == name
+            return Ok(KadminBoolReply { conn: got.conn, value: true })
+    // A reply that names no entry for the topic is a broker that does
+    // not have it.  An older broker answers an unknown topic with the
+    // error code and no name at all, so the two readings are one fact
+    // spelled differently — and this is the question for which the
+    // absence of the name is an answer rather than an omission.
+    Ok(KadminBoolReply { conn: got.conn, value: false })
 
 // A connection and a yes or no.
 pub struct KadminBoolReply
@@ -221,14 +646,18 @@ pub struct KadminBoolReply
 // failure that produces no error anywhere.
 pub fn earliest_offsets(c: kafkaconn.Kconn,
                         topic: Str) -> Result<KadminOffsetsReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.earliest_offsets")
+
+    let asked = ask_offsets(c, topic, kafkareq.earliest_offset())!
+    Ok(KadminOffsetsReply { conn: asked.conn, offsets: asked.offsets })
 
 // The offset one past the last record of each partition of a topic.
 //
 // The number a lag is measured against.
 pub fn latest_offsets(c: kafkaconn.Kconn,
                       topic: Str) -> Result<KadminOffsetsReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.latest_offsets")
+
+    let asked = ask_offsets(c, topic, kafkareq.latest_offset())!
+    Ok(KadminOffsetsReply { conn: asked.conn, offsets: asked.offsets })
 
 // The first offset at or after an instant, per partition.
 //
@@ -237,7 +666,9 @@ pub fn latest_offsets(c: kafkaconn.Kconn,
 // not offset minus one.
 pub fn offsets_at_time(c: kafkaconn.Kconn, topic: Str,
                        unix_millis: Int) -> Result<KadminOffsetsReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.offsets_at_time")
+
+    let asked = ask_offsets(c, topic, unix_millis)!
+    Ok(KadminOffsetsReply { conn: asked.conn, offsets: asked.offsets })
 
 // A connection and some partition offsets.
 pub struct KadminOffsetsReply
@@ -251,7 +682,45 @@ pub struct KadminOffsetsReply
 // some.
 pub fn partition_sizes(c: kafkaconn.Kconn,
                        topic: Str) -> Result<KadminOffsetsReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.partition_sizes")
+
+    let planned = plan_for(c, topic)!
+    var conn = planned.conn
+    var out: [KadminPartitionOffset] = []
+    // The fault is RECORDED below and answered at the single exit,
+    // rather than propagated with `!` from inside the loop — which is
+    // what the three `let … !` calls here did — because of a compiler
+    // defect rather than taste: an early return while `conn`, which the
+    // tail moves into the answer, is still live leaks that local and
+    // everything reachable from it, so the whole connection was
+    // stranded (every verdict green beside `11 object(s) leaked`, exit
+    // 23).  The filing is
+    // `memory-perceus/an-early-return-skips-the-release-of-a-call-bound-local-the-tail-moves`;
+    // collapse this back to the `!` calls when that filing closes.
+    var stopped = false
+    var answer: Result<[KadminPartitionOffset], kafkaclienterror.KclientFault> = Ok([])
+    for led in planned.leaders
+        if not stopped
+            match ask_leader(conn, topic, led, kafkareq.earliest_offset())
+                Err(f)    =>
+                    stopped = true
+                    answer = Err(f)
+                Ok(early) =>
+                    conn = early.conn
+                    match ask_leader(conn, topic, led, kafkareq.latest_offset())
+                        Err(f)   =>
+                            stopped = true
+                            answer = Err(f)
+                        Ok(late) =>
+                            conn = late.conn
+                            match sizes_of(topic, early.offsets, late.offsets)
+                                Err(f)   =>
+                                    stopped = true
+                                    answer = Err(f)
+                                Ok(made) =>
+                                    out = list.append(out, made)
+    match answer
+        Err(f) => Err(f)
+        Ok(_)  => Ok(KadminOffsetsReply { conn: conn, offsets: out })
 
 // A group's committed offsets.
 //
@@ -260,7 +729,32 @@ pub fn partition_sizes(c: kafkaconn.Kconn,
 // broker from the partition leaders.
 pub fn group_offsets(c: kafkaconn.Kconn, group_id: Str,
                      topics: [Str]) -> Result<KadminGroupOffsetsReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.group_offsets")
+
+    // The coordinator first: `FindCoordinator` is answered by any
+    // broker, and `OffsetFetch` is answered by the group's coordinator
+    // and by nobody else.  The connection given is used when it is the
+    // coordinator and a transient one when it is not, because this is
+    // one request and not a session.
+    let found = kafkaconn.find_coordinator(c, group_id)!
+    let where = kafkaconn.coordinator_for(found.cluster, group_id)
+    match where
+        // cov: skip — `find_coordinator` has just answered a snapshot naming THIS
+        // group's coordinator whenever the reply carried no error, so this lookup
+        // cannot miss; it answers an `Option` because the snapshot holds a list.
+        None    =>
+            return Err(kafkaclienterror.KclientNoCoordinator(group_id))
+        Some(a) =>
+            let r = reach(found.conn, a)!
+            if r.owned
+                let answered = kafkagroup.fetch_offsets(r.conn, group_id, topics)
+                release(r)
+                let got = answered!
+                let offsets = as_admin_offsets(got.offsets)
+                Ok(KadminGroupOffsetsReply { conn: found.conn, offsets: offsets })
+            else
+                let got = kafkagroup.fetch_offsets(r.conn, group_id, topics)!
+                let offsets = as_admin_offsets(got.offsets)
+                Ok(KadminGroupOffsetsReply { conn: got.conn, offsets: offsets })
 
 // A connection and a group's offsets.
 pub struct KadminGroupOffsetsReply
@@ -287,7 +781,58 @@ pub struct KadminGroupOffsetsReply
 // ```
 pub fn group_lag(c: kafkaconn.Kconn, group_id: Str,
                  topics: [Str]) -> Result<KadminLagReply, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.group_lag")
+
+    // The committed offsets first, because they say which partitions
+    // the group holds and therefore what there is a lag to measure —
+    // and because a partition the group never committed has a lag of
+    // `-1` rather than the whole retained log.
+    let held = group_offsets(c, group_id, topics)!
+    var conn = held.conn
+    var lags: [KadminLag] = []
+    var names: [Str] = []
+    // The fault is RECORDED below and answered at the single exit,
+    // rather than returned from inside the loop, because of a compiler
+    // defect rather than taste: an early `return` while `conn` — which
+    // the tail moves into the answer — is still live leaks the local
+    // and everything reachable from it, so the whole connection was
+    // stranded on this path (every verdict green beside `the run
+    // leaked`, exit 23).  The filing is
+    // `memory-perceus/an-early-return-skips-the-release-of-a-call-bound-local-the-tail-moves`;
+    // collapse this back to the `return` when that filing closes.
+    var unplaced = false
+    var unplaced_topic = ""
+    var unplaced_partition = 0
+    for o in held.offsets
+        if not unplaced and not list.contains(names, o.topic)
+            names = list.push(names, o.topic)
+            // `ListOffsets` for the latest offset goes to the partition
+            // leaders, which is a second set of brokers from the
+            // coordinator the offsets came from.
+            let latest = ask_offsets(conn, o.topic, kafkareq.latest_offset())!
+            conn = latest.conn
+            for other in held.offsets
+                if not unplaced and other.topic == o.topic
+                    let mark = offset_named(latest.offsets, other.partition)
+                    match mark
+                        None    =>
+                            // A partition the group has committed but
+                            // the brokers would not place: a lag for it
+                            // would be a guess.
+                            unplaced = true
+                            unplaced_topic = other.topic
+                            unplaced_partition = other.partition
+                        Some(l) =>
+                            var lag = -1
+                            if other.has_committed
+                                lag = l.offset - other.next_offset
+                            lags = list.push(lags, KadminLag { topic: other.topic,
+                                    partition: other.partition, latest_offset: l.offset,
+                                    committed_offset: other.next_offset, lag: lag })
+    if unplaced
+        Err(kafkaclienterror.KclientBrokerError(kafkaerror.KafkaErrUnknownServer,
+                                                unplaced_topic, unplaced_partition))
+    else
+        Ok(KadminLagReply { conn: conn, lags: lags })
 
 // A connection and a group's lag.
 pub struct KadminLagReply
@@ -307,7 +852,14 @@ pub struct KadminLagReply
 //     println("${kafkaadmin.total_lag([])}")             // 0
 // ```
 pub fn total_lag(lags: [KadminLag]) -> Int
-    todo("kafka-nv.kafkaadmin.total_lag")
+
+    var total = 0
+    for l in lags
+        // A partition the group has never committed is skipped rather
+        // than counted as a whole log's worth of lag.
+        if l.committed_offset >= 0
+            total = total + l.lag
+    total
 
 // Turn a group's stored offsets into the shape `kafkagroup` uses.
 //
@@ -315,7 +867,17 @@ pub fn total_lag(lags: [KadminLag]) -> Int
 // measures a group and then repositions it hands these to
 // `kafkagroup.commit_offsets`.
 pub fn as_group_offsets(offsets: [KadminGroupOffset]) -> [kafkagroup.KgroupOffset]
-    todo("kafka-nv.kafkaadmin.as_group_offsets")
+
+    var out: [kafkagroup.KgroupOffset] = []
+    for o in offsets
+        // An uncommitted partition is passed through with its `-1`
+        // rather than dropped: `kafkagroup.is_uncommitted` is what
+        // reads it, and a tool repositioning a group is deciding what
+        // to do about exactly those partitions.
+        out = list.push(out, KgroupOffset { topic: o.topic, partition: o.partition,
+                        next_offset: o.next_offset, leader_epoch: -1,
+                        metadata: o.metadata })
+    out
 
 // ── the writes, which this release cannot do ─────────────────────────
 
@@ -331,17 +893,24 @@ pub fn as_group_offsets(offsets: [KadminGroupOffset]) -> [kafkagroup.KgroupOffse
 //     println("${kafkaadmin.new_topic("orders", 12, 3).partition_count}")   // 12
 // ```
 pub fn new_topic(name: Str, partitions: Int, replication_factor: Int) -> KadminNewTopic
-    todo("kafka-nv.kafkaadmin.new_topic")
+
+    KadminNewTopic { name: name, partition_count: partitions,
+                     replication_factor: replication_factor,
+                     config_keys: [], config_values: [] }
 
 // The same topic with one configuration entry, such as
 // `("retention.ms", "604800000")`.
 pub fn with_config(t: KadminNewTopic, key: Str, value: Str) -> KadminNewTopic
-    todo("kafka-nv.kafkaadmin.with_config")
+
+    KadminNewTopic { name: t.name, partition_count: t.partition_count,
+                     replication_factor: t.replication_factor,
+                     config_keys: list.push(list.clone(t.config_keys), key),
+                     config_values: list.push(list.clone(t.config_values), value) }
 
 // Create a topic.
 //
 // **Answers `KclientNotSupported` in this release**, naming
-// `CreateTopics` — the API key kafka-codec-nv 0.0.1 does not encode.
+// `CreateTopics` — the API key kafka-codec-nv does not encode.
 // The signature is published so that the shape does not change when
 // the codec grows the key; see the module comment and the README's
 // Status section.
@@ -360,7 +929,11 @@ pub fn with_config(t: KadminNewTopic, key: Str, value: Str) -> KadminNewTopic
 // ```
 pub fn create_topic(c: kafkaconn.Kconn,
                     t: KadminNewTopic) -> Result<kafkaconn.Kconn, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.create_topic")
+
+    // The topic is not touched: nothing can be sent, and a function
+    // that half-built a request would be one whose signature said more
+    // than the release does.
+    Err(not_supported("create_topic", "CreateTopics", ", so ${t.name} cannot be created"))
 
 // Delete a topic.
 //
@@ -368,7 +941,8 @@ pub fn create_topic(c: kafkaconn.Kconn,
 // `DeleteTopics`.
 pub fn delete_topic(c: kafkaconn.Kconn,
                     name: Str) -> Result<kafkaconn.Kconn, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.delete_topic")
+
+    Err(not_supported("delete_topic", "DeleteTopics", ", so ${name} cannot be deleted"))
 
 // Add partitions to a topic.
 //
@@ -380,7 +954,9 @@ pub fn delete_topic(c: kafkaconn.Kconn,
 // it.
 pub fn create_partitions(c: kafkaconn.Kconn, name: Str,
                          total: Int) -> Result<kafkaconn.Kconn, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaadmin.create_partitions")
+
+    Err(not_supported("create_partitions", "CreatePartitions",
+        ", so ${name} cannot be widened to ${total} partitions"))
 
 // Whether an administrative operation is one this release can perform.
 //
@@ -396,7 +972,8 @@ pub fn create_partitions(c: kafkaconn.Kconn, name: Str,
 //     println("${kafkaadmin.supports("create_topic")}")       // false
 // ```
 pub fn supports(operation: Str) -> Bool
-    todo("kafka-nv.kafkaadmin.supports")
+
+    list.contains(admin_reads(), operation)
 
 // The operations this release cannot perform, and the API key each one
 // is waiting for.
@@ -404,4 +981,8 @@ pub fn supports(operation: Str) -> Bool
 // `["create_topic: CreateTopics", "delete_topic: DeleteTopics",
 // "create_partitions: CreatePartitions"]`.
 pub fn unsupported_operations() -> [Str]
-    todo("kafka-nv.kafkaadmin.unsupported_operations")
+
+    // The API key each one is waiting for, which is what the README's
+    // Status table names.
+    ["create_topic: CreateTopics", "delete_topic: DeleteTopics",
+     "create_partitions: CreatePartitions"]

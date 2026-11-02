@@ -1,10 +1,6 @@
 // kafkaconn_tests.nv — the API suite for the socket half and the two
 // caches.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: kafka-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // WHAT IS ASSERTABLE WITH NO CLUSTER.  The options are a value, so
 // every default and every refusal in `check_options` can be asserted.
 // The cluster snapshot is a value, so leader lookup, partition counts,
@@ -138,8 +134,10 @@ fn test_the_connecting_surface_refuses_a_closed_port() [io, net, time]
 
 @test
 fn test_the_connected_surface_is_named_where_a_caller_would_reach_it() [io, net, time]
-    // Everything below needs a live broker, so this states what each
-    // one is for and reaches its `todo()` through the bootstrap.
+    // Everything below needs a live broker and nothing listens on port
+    // 1, so this states what each call is for and each one answers a
+    // refused connection rather than a value.  The suite that answers
+    // real bytes over a socket is `kafka_client_edge_tests`.
     let o = kafkaconn.with_bootstrap(kafkaconn.default_options("novo"),
                                      [kafkaconn.address("127.0.0.1", 1)])
 

@@ -1,8 +1,6 @@
 // kafkaproducer.nv — batching, partitioning and acknowledgement, with
 // the socket in exactly one function.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `send` DOES NOT SEND.  It chooses the partition, checks the record
 // against the size ceilings, appends it to that partition's batch and
 // answers whether the batch must now go out.  `flush` is the only
@@ -55,10 +53,376 @@
 // exactly and a caller that wants real jitter passes what its own
 // generator produced.
 
+use std.time
 use kafkaclienterror
 use kafkaconn
+use kafkaerror
 use kafkarecords
+use kafkareq
+use kafkaresp
 
+// ── private helpers ──────────────────────────────────────────────────
+
+// Milliseconds since the Unix epoch.
+//
+// `time.now` is whole seconds as a `Float`, so the millisecond field is
+// always `000` — the same reading `kafkaconn` takes for a cache age — a
+// resolution a deadline measured in milliseconds can live with, and the
+// only clock this module reads.
+fn now_millis() -> Int [time]
+    time.unix_ts(time.now()) * 1000
+
+// The most requests an idempotent producer may have in flight.
+//
+// Five, because that is how many batches per partition a broker
+// deduplicates for one producer id.
+fn idempotent_max_in_flight() -> Int
+    5
+
+// One byte of a key, or `0` past its end.
+//
+// `bytes.byte_at` answers an optional because it cannot know where a
+// caller's index came from; `murmur2` bounds its own indices and would
+// rather read a zero than refuse a key.
+fn key_byte(key: Bytes, i: Int) -> Int
+    bytes.byte_at(key, i) ?? 0
+
+// Kafka's own key hash: Murmur2, as the Java client's default
+// partitioner runs it.
+//
+// `hash(key) mod partitions` is this module's promise, and this is the
+// hash a Kafka client is expected to use: a producer in this package
+// and one in Java then place the same key in the same partition, which
+// is the property a fleet written in two languages depends on.  The
+// arithmetic wraps at thirty-two bits and every mask below says so,
+// because `Int` here is sixty-four.
+//
+// The seed (0x9747b28c), the multiplier (0x5bd1e995) and the final mix
+// are `Utils.murmur2`'s, and the tail is its switch-with-fallthrough
+// spelled out, because a fallthrough is not something novo has.
+fn murmur2(key: Bytes) -> Int
+    let length = bytes.len(key)
+    let m = 1540483477
+    var h = (2538058380 ^ length) & 0xFFFFFFFF
+    var i = 0
+    while i + 4 <= length
+        var k = key_byte(key, i) + (key_byte(key, i + 1) << 8)
+                + (key_byte(key, i + 2) << 16) + (key_byte(key, i + 3) << 24)
+        k = (k * m) & 0xFFFFFFFF
+        k = (k ^ (k >>> 24)) & 0xFFFFFFFF
+        k = (k * m) & 0xFFFFFFFF
+        h = (h * m) & 0xFFFFFFFF
+        h = (h ^ k) & 0xFFFFFFFF
+        i = i + 4
+    let tail = length - i
+    if tail >= 3
+        h = (h ^ (key_byte(key, i + 2) << 16)) & 0xFFFFFFFF
+    if tail >= 2
+        h = (h ^ (key_byte(key, i + 1) << 8)) & 0xFFFFFFFF
+    if tail >= 1
+        h = (h ^ key_byte(key, i)) & 0xFFFFFFFF
+        h = (h * m) & 0xFFFFFFFF
+    h = (h ^ (h >>> 13)) & 0xFFFFFFFF
+    h = (h * m) & 0xFFFFFFFF
+    h = (h ^ (h >>> 15)) & 0xFFFFFFFF
+    h
+
+// A hash as a partition candidate.
+//
+// Kafka's own `toPositive`: the sign bit is dropped rather than
+// negated, so that `% partitions` spreads over the whole range instead
+// of folding on the negative half.
+fn positive(n: Int) -> Int
+    n & 0x7FFFFFFF
+
+// Sleep between two attempts, when there is a wait to serve.
+//
+// The jitter is the caller's number — this package declares no
+// `[rand]` — and it is added to every backoff rather than to one of
+// them, so a caller that passed a jitter gets the same wait each time.
+fn pause_millis(ms: Int) [time]
+    if ms > 0
+        time.sleep(int.to_float(ms) / 1000.0)
+
+// Whether two addresses are the same broker.
+//
+// The host and port is what a socket is opened to.  The node id is
+// what a snapshot knows, and a caller may have connected to that
+// broker under a name the cluster spells differently.
+fn same_broker(a: kafkaconn.KconnAddress, b: kafkaconn.KconnAddress) -> Bool
+    if a.host == b.host and a.port == b.port
+        return true
+    a.node_id >= 0 and a.node_id == b.node_id
+
+// The bytes a batch costs before its records: the two length fields,
+// the leader epoch, the magic, the checksum and the fixed tail from the
+// leader epoch's end to the record count.
+fn batch_header_bytes() -> Int
+    61
+
+// The size of a batch whose records were not compressed.
+//
+// The fallback for a batch whose codec the connection has no function
+// for: `batch_size` cannot compress it, and a producer that has not run
+// `check_config` still has to answer a number for its ceiling.
+// `record_size` is the codec's own per-record measure, so what comes
+// back is an encoding and not a sum of payloads.
+fn plain_bytes(b: kafkarecords.KafkaRecordBatch) -> Int
+    var total = batch_header_bytes()
+    for r in b.records
+        total = total + kafkarecords.record_size(b, r)
+    total
+
+// How many bytes a batch would take on the wire.
+//
+// The codec's answer, because a batch's records carry varint deltas
+// whose width depends on the batch and because a codec changes what the
+// bytes are — and the plain shape of the same records when the codec
+// the batch names is one the connection does not hold.
+fn encoded_bytes(b: kafkarecords.KafkaRecordBatch, set: kafkarecords.KafkaCodecSet) -> Int
+    match kafkarecords.batch_size(b, set)
+        Ok(n)  => n
+        Err(_) => plain_bytes(b)
+
+// How many bytes every batch in a list would take.
+fn total_bytes(batches: [KproducerBatch], set: kafkarecords.KafkaCodecSet) -> Int
+    var total = 0
+    for b in batches
+        total = total + encoded_bytes(b.batch, set)
+    total
+
+// The pending batch for one partition, or `None`.
+fn batch_for(p: Kproducer, topic: Str, partition: Int) -> ?KproducerBatch
+    for b in p.pending
+        if b.topic == topic and b.partition == partition
+            return Some(b)
+    None
+
+// The list with one partition's batch replaced in place, or added when
+// that partition had none.
+//
+// In place, so that a flush's request and its results keep the order
+// the partitions were first sent in.
+fn put_batch(batches: [KproducerBatch], b: KproducerBatch) -> [KproducerBatch]
+    var out: [KproducerBatch] = []
+    var replaced = false
+    for prev in batches
+        if prev.topic == b.topic and prev.partition == b.partition
+            out = list.push(out, b)
+            replaced = true
+        else
+            out = list.push(out, prev)
+    if not replaced
+        out = list.push(out, b)
+    out
+
+// The instant the oldest pending batch was opened: the earliest base
+// instant any of them carries, or `0` when none carries one.
+//
+// A batch's base instant is its first record's instant — see
+// `open_instant` — so this is a read of what the batches already hold
+// and not a clock.
+fn oldest_open_instant(batches: [KproducerBatch]) -> Int
+    var oldest = 0
+    for b in batches
+        let at = b.batch.base_timestamp
+        if at > 0 and (oldest == 0 or at < oldest)
+            oldest = at
+    oldest
+
+// The same producer over a different buffer.
+//
+// The byte count and the linger baseline are recomputed rather than
+// carried over, because a flush takes the batch that was oldest and
+// leaves younger ones behind.
+fn with_pending(p: Kproducer, pending: [KproducerBatch]) -> Kproducer
+    Kproducer { conn: p.conn, cluster: p.cluster, config: p.config, pending: pending,
+                buffered_bytes: total_bytes(pending, p.conn.options.codecs),
+                oldest_batch_millis: oldest_open_instant(pending), closed: p.closed }
+
+// The instant a batch that is about to be opened is opened at.
+//
+// `send` is `[]` and cannot read a clock, so the instant is the
+// caller's own: the message's `timestamp_millis`, which `at_time` sets,
+// or the epoch when the caller gave none.  The same number becomes the
+// batch's base timestamp in the record bytes and the producer's linger
+// baseline, and a zero is why `linger_elapsed` treats a batch of
+// unstamped records as having no deadline to measure: there is no
+// instant in it to measure one from.
+fn open_instant(m: KproducerMessage) -> Int
+    if m.timestamp_millis < 0
+        return 0
+    m.timestamp_millis
+
+// The wire record a message describes.
+//
+// Which constructor a message gets is the whole of what decides
+// whether its value is a deletion, whether its key is a partition and
+// whether its ordering is the key's: `key_is_null` spreads it and
+// `value_is_null` makes it a tombstone.
+fn record_of(m: KproducerMessage) -> kafkarecords.KafkaRecord
+    var r = kafkarecords.record(m.key, m.value)
+    if m.key_is_null
+        r = kafkarecords.record_without_key(m.value)
+    if m.value_is_null
+        r = kafkarecords.tombstone(m.key)
+    if m.timestamp_millis >= 0
+        r = kafkarecords.record_at(r, m.timestamp_millis)
+    if list.len(m.headers) > 0
+        r = kafkarecords.with_headers(r, m.headers)
+    r
+
+// How many records are buffered, which is also the round-robin's
+// rotation.
+//
+// A producer's fields are its published interface, so there is no
+// counter to keep and the rotation is derived from what is held: the
+// nth unbuffered record goes to partition n, modulo the partition
+// count.  A producer that flushes after every record therefore restarts
+// the spread from partition zero each time — the load across partitions
+// is still even, the phase is not — so a caller that needs a fixed
+// phase passes a key instead.
+fn rotation_seed(p: Kproducer) -> Int
+    buffered_count(p)
+
+// Which partition a message lands in, given the topic's partition
+// count.
+//
+// A key hashes; everything else is spread.  A keyless record under
+// `KproducerByKeyHash` is spread one record at a time rather than
+// Kafka's sticky-per-batch choice of one partition: this module's own
+// word for it is "spread", and a spread that changes per record needs
+// no state to remember the last choice — which is state a producer
+// whose fields are its published interface cannot keep.
+fn partition_index(p: Kproducer, m: KproducerMessage, count: Int) -> Int
+    if p.config.partitioner == KproducerRoundRobin
+        return rotation_seed(p) % count
+    if m.key_is_null
+        return rotation_seed(p) % count
+    positive(murmur2(m.key)) % count
+
+// Whether a failed batch stays pending after a flush.
+//
+// Retriable is the test, and it means "the same bytes could succeed
+// later": a partition whose leader the snapshot has not caught up with,
+// a leader that is another broker, a broker that was busy.  A caller
+// that refreshes the snapshot and flushes again still has those
+// records.  A record that is too large, a codec the connection has no
+// function for, a configuration fault — those fail the same way
+// forever, so the batch goes and the fault is reported in its result.
+fn keeps_pending(f: ?kafkaclienterror.KclientFault) -> Bool
+    match f
+        None    => false
+        Some(x) => kafkaclienterror.is_retriable(x)
+
+// One partition's result.
+fn result_for(b: KproducerBatch, base_offset: Int,
+              f: ?kafkaclienterror.KclientFault) -> KproducerResult
+    KproducerResult { topic: b.topic, partition: b.partition, base_offset: base_offset,
+                      count: list.len(b.batch.records), error: f }
+
+// One result per batch that went out under `acks = 0`.
+//
+// The broker sends nothing back — not an empty response, nothing — so
+// there is no offset to report and no error to report either, and a
+// batch written this way is written for good as far as this client
+// can tell.
+fn unacknowledged_results(batches: [KproducerBatch]) -> [KproducerResult]
+    let out: [KproducerResult] = batches |> list.map(b => result_for(b, -1, None))
+    out
+
+// The result the broker gave for one partition, or `None`.
+fn produce_result_for(reply: kafkaresp.KafkaProduceResponse, topic: Str,
+                      partition: Int) -> ?kafkaresp.KafkaProduceResult
+    for t in reply.topics
+        if t.name == topic
+            for r in t.partitions
+                if r.index == partition
+                    return Some(r)
+    None
+
+// One result per batch, in the order the batches went out.
+fn results_from(reply: kafkaresp.KafkaProduceResponse,
+                batches: [KproducerBatch]) -> [KproducerResult]
+    var out: [KproducerResult] = []
+    for b in batches
+        let found = produce_result_for(reply, b.topic, b.partition)
+        match found
+            Some(r) =>
+                out = list.push(out, result_for(b, r.base_offset,
+                    kafkaclienterror.of_error_code(r.error_code, b.topic, b.partition)))
+            None    =>
+                // A produce reply names every partition that was in the
+                // request, so a partition missing from it is a broker
+                // that lost track of one rather than a partition that
+                // succeeded — and answering "written" for it would be
+                // exactly the silent success this package refuses.
+                out = list.push(out, result_for(b, -1,
+                    Some(kafkaclienterror.KclientBrokerError(
+                             kafkaerror.KafkaErrUnknownServer, b.topic, b.partition))))
+    out
+
+// The produce request's topics: one entry per topic, one entry per
+// partition of it that has a batch waiting.
+fn produce_topics(batches: [KproducerBatch]) -> [kafkareq.KafkaProduceTopic]
+    var names: [Str] = []
+    var out: [kafkareq.KafkaProduceTopic] = []
+    for b in batches
+        if not list.contains(names, b.topic)
+            names = list.push(names, b.topic)
+            var partitions: [kafkareq.KafkaProducePartition] = []
+            for other in batches
+                if other.topic == b.topic
+                    partitions = list.push(partitions,
+                        KafkaProducePartition { index: other.partition,
+                                                batches: [other.batch] })
+            out = list.push(out, KafkaProduceTopic { name: b.topic,
+                                                     partitions: partitions })
+    out
+
+// The request that carries every batch of one leader's group.
+fn produce_request_for(batches: [KproducerBatch],
+                       config: KproducerConfig) -> kafkareq.KafkaProduceRequest
+    kafkareq.produce_request(ack_number(config.acks), config.request_timeout_ms,
+                             produce_topics(batches))
+
+// One produce attempt's outcome: the connection as it now is, and one
+// result per batch that went out.
+struct KproducerAttempt
+    conn: kafkaconn.Kconn
+    results: [KproducerResult]
+
+// One produce request over one connection.
+//
+// An `Err` is a failure of the request itself — a write that did not
+// go, a connection that went away, a reply that never came — which says
+// nothing about individual partitions.  `KproducerAckNone` is the case
+// with no reply at all, and the one request in the protocol that takes
+// `send_only`.
+fn produce_attempt(conn: kafkaconn.Kconn, batches: [KproducerBatch], config: KproducerConfig,
+                   request: kafkareq.KafkaProduceRequest) -> Result<KproducerAttempt, KclientFault> [net, time]
+    if config.acks == KproducerAckNone
+        match kafkaconn.send_only(conn, KafkaProduceReq(request))
+            Ok(c)  => Ok(KproducerAttempt { conn: c,
+                                            results: unacknowledged_results(batches) })
+            Err(f) => Err(f)
+    else
+        let outcome = kafkaconn.call(conn, KafkaProduceReq(request))!
+        let response = outcome.response
+        match response
+            kafkaresp.KafkaProduceResp(v) =>
+                Ok(KproducerAttempt { conn: outcome.conn,
+                                      results: results_from(v, batches) })
+            _                             =>
+                // The codec picks a response by the api key the reply's
+                // correlation id was sent under, so a produce reply
+                // cannot decode as another api's response; the arm is
+                // here because a match over the response enum has to be
+                // complete.
+                // cov: skip — the same completeness arm as the two above: a Produce
+                Err(kafkaclienterror.KclientBadConfig("produce",
+                    // request cannot decode as another api's answer.
+                    "a Produce request was answered with something else"))
 // How many replicas must acknowledge a write.
 //
 // ```novo
@@ -212,7 +576,12 @@ pub struct KproducerFlushed
 //     println("${kafkaproducer.default_config().linger_ms}")      // 5
 // ```
 pub fn default_config() -> KproducerConfig
-    todo("kafka-nv.kafkaproducer.default_config")
+    KproducerConfig { acks: KproducerAckAll, linger_ms: 5, batch_max_bytes: 16384,
+                      max_request_bytes: 1048576, request_timeout_ms: 30000,
+                      compression: kafkarecords.KafkaNoCompression,
+                      partitioner: KproducerByKeyHash, retries: 5,
+                      retry_backoff_ms: 100, retry_jitter_ms: 0, max_in_flight: 5,
+                      idempotent: false }
 
 // The same configuration with an acknowledgement policy.
 //
@@ -224,19 +593,40 @@ pub fn default_config() -> KproducerConfig
 //     println("${kafkaproducer.ack_number(c.acks)}")              // 1
 // ```
 pub fn with_acks(c: KproducerConfig, a: KproducerAck) -> KproducerConfig
-    todo("kafka-nv.kafkaproducer.with_acks")
+    KproducerConfig { acks: a, linger_ms: c.linger_ms,
+                      batch_max_bytes: c.batch_max_bytes,
+                      max_request_bytes: c.max_request_bytes,
+                      request_timeout_ms: c.request_timeout_ms,
+                      compression: c.compression, partitioner: c.partitioner,
+                      retries: c.retries, retry_backoff_ms: c.retry_backoff_ms,
+                      retry_jitter_ms: c.retry_jitter_ms, max_in_flight: c.max_in_flight,
+                      idempotent: c.idempotent }
 
 // The same configuration with a linger.
 //
 // `0` sends as soon as there is anything to send, which costs a round
 // trip per record.
 pub fn with_linger(c: KproducerConfig, linger_ms: Int) -> KproducerConfig
-    todo("kafka-nv.kafkaproducer.with_linger")
+    KproducerConfig { acks: c.acks, linger_ms: linger_ms,
+                      batch_max_bytes: c.batch_max_bytes,
+                      max_request_bytes: c.max_request_bytes,
+                      request_timeout_ms: c.request_timeout_ms,
+                      compression: c.compression, partitioner: c.partitioner,
+                      retries: c.retries, retry_backoff_ms: c.retry_backoff_ms,
+                      retry_jitter_ms: c.retry_jitter_ms, max_in_flight: c.max_in_flight,
+                      idempotent: c.idempotent }
 
 // The same configuration with the two size ceilings.
 pub fn with_batching(c: KproducerConfig, batch_max_bytes: Int,
                      max_request_bytes: Int) -> KproducerConfig
-    todo("kafka-nv.kafkaproducer.with_batching")
+    KproducerConfig { acks: c.acks, linger_ms: c.linger_ms,
+                      batch_max_bytes: batch_max_bytes,
+                      max_request_bytes: max_request_bytes,
+                      request_timeout_ms: c.request_timeout_ms,
+                      compression: c.compression, partitioner: c.partitioner,
+                      retries: c.retries, retry_backoff_ms: c.retry_backoff_ms,
+                      retry_jitter_ms: c.retry_jitter_ms, max_in_flight: c.max_in_flight,
+                      idempotent: c.idempotent }
 
 // The same configuration with a compression codec.
 //
@@ -245,11 +635,25 @@ pub fn with_batching(c: KproducerConfig, batch_max_bytes: Int,
 // configuration that names a codec the connection does not hold is
 // caught by `check_config` rather than at the first flush.
 pub fn with_compression(c: KproducerConfig, codec: kafkarecords.KafkaCompression) -> KproducerConfig
-    todo("kafka-nv.kafkaproducer.with_compression")
+    KproducerConfig { acks: c.acks, linger_ms: c.linger_ms,
+                      batch_max_bytes: c.batch_max_bytes,
+                      max_request_bytes: c.max_request_bytes,
+                      request_timeout_ms: c.request_timeout_ms,
+                      compression: codec, partitioner: c.partitioner,
+                      retries: c.retries, retry_backoff_ms: c.retry_backoff_ms,
+                      retry_jitter_ms: c.retry_jitter_ms, max_in_flight: c.max_in_flight,
+                      idempotent: c.idempotent }
 
 // The same configuration with a partitioner.
 pub fn with_partitioner(c: KproducerConfig, p: KproducerPartitioner) -> KproducerConfig
-    todo("kafka-nv.kafkaproducer.with_partitioner")
+    KproducerConfig { acks: c.acks, linger_ms: c.linger_ms,
+                      batch_max_bytes: c.batch_max_bytes,
+                      max_request_bytes: c.max_request_bytes,
+                      request_timeout_ms: c.request_timeout_ms,
+                      compression: c.compression, partitioner: p,
+                      retries: c.retries, retry_backoff_ms: c.retry_backoff_ms,
+                      retry_jitter_ms: c.retry_jitter_ms, max_in_flight: c.max_in_flight,
+                      idempotent: c.idempotent }
 
 // The same configuration with a retry policy.
 //
@@ -259,7 +663,14 @@ pub fn with_partitioner(c: KproducerConfig, p: KproducerPartitioner) -> Kproduce
 // schedule — see the module comment.
 pub fn with_retries(c: KproducerConfig, retries: Int, backoff_ms: Int,
                     jitter_ms: Int) -> KproducerConfig
-    todo("kafka-nv.kafkaproducer.with_retries")
+    KproducerConfig { acks: c.acks, linger_ms: c.linger_ms,
+                      batch_max_bytes: c.batch_max_bytes,
+                      max_request_bytes: c.max_request_bytes,
+                      request_timeout_ms: c.request_timeout_ms,
+                      compression: c.compression, partitioner: c.partitioner,
+                      retries: retries, retry_backoff_ms: backoff_ms,
+                      retry_jitter_ms: jitter_ms, max_in_flight: c.max_in_flight,
+                      idempotent: c.idempotent }
 
 // The same configuration with idempotence on or off.
 //
@@ -279,7 +690,20 @@ pub fn with_retries(c: KproducerConfig, retries: Int, backoff_ms: Int,
 // ```
 pub fn with_idempotence(c: KproducerConfig,
                         on: Bool) -> Result<KproducerConfig, kafkaclienterror.KclientFault>
-    todo("kafka-nv.kafkaproducer.with_idempotence")
+    if on and c.acks != KproducerAckAll
+        return Err(kafkaclienterror.KclientBadConfig("acks",
+                   "must be all when the producer is idempotent"))
+    if on and c.max_in_flight > idempotent_max_in_flight()
+        return Err(kafkaclienterror.KclientBadConfig("max_in_flight",
+                   "must be ${idempotent_max_in_flight()} or fewer when the producer is idempotent"))
+    Ok(KproducerConfig { acks: c.acks, linger_ms: c.linger_ms,
+                         batch_max_bytes: c.batch_max_bytes,
+                         max_request_bytes: c.max_request_bytes,
+                         request_timeout_ms: c.request_timeout_ms,
+                         compression: c.compression, partitioner: c.partitioner,
+                         retries: c.retries, retry_backoff_ms: c.retry_backoff_ms,
+                         retry_jitter_ms: c.retry_jitter_ms,
+                         max_in_flight: c.max_in_flight, idempotent: on })
 
 // The fault in an unusable configuration, or `None`.
 //
@@ -289,12 +713,35 @@ pub fn with_idempotence(c: KproducerConfig,
 // contradict it, and a compression codec the connection has no
 // function for.
 pub fn check_config(c: KproducerConfig, conn: kafkaconn.Kconn) -> ?kafkaclienterror.KclientFault
-    todo("kafka-nv.kafkaproducer.check_config")
+    if c.batch_max_bytes > c.max_request_bytes
+        return Some(kafkaclienterror.KclientBadConfig("batch_max_bytes",
+                   "is above the ${c.max_request_bytes}-byte request ceiling, so a full batch could never be sent"))
+    if c.linger_ms > c.request_timeout_ms
+        return Some(kafkaclienterror.KclientBadConfig("linger_ms",
+                   "is longer than the ${c.request_timeout_ms}-millisecond broker timeout it is bounded by"))
+    if c.idempotent and c.acks != KproducerAckAll
+        return Some(kafkaclienterror.KclientBadConfig("acks",
+                   "must be all when the producer is idempotent"))
+    if c.idempotent and c.max_in_flight > idempotent_max_in_flight()
+        return Some(kafkaclienterror.KclientBadConfig("max_in_flight",
+                   "must be ${idempotent_max_in_flight()} or fewer when the producer is idempotent"))
+    if kafkarecords.needs_codec(c.compression)
+        let held = kafkarecords.codec_for(conn.options.codecs, c.compression)
+        match held
+            Some(_) => None
+            None    =>
+                Some(kafkaclienterror.KclientBadConfig("compression",
+                     "${kafkarecords.compression_name(c.compression)} is not a codec this connection holds"))
+    else
+        None
 
 // The number the protocol puts on the wire for an acknowledgement
 // policy: `0`, `1`, `-1`.
 pub fn ack_number(a: KproducerAck) -> Int
-    todo("kafka-nv.kafkaproducer.ack_number")
+    match a
+        KproducerAckNone   => 0
+        KproducerAckLeader => 1
+        KproducerAckAll    => -1
 
 // ── messages, all of it pure ─────────────────────────────────────────
 
@@ -312,7 +759,9 @@ pub fn ack_number(a: KproducerAck) -> Int
 //     println(m.topic)
 // ```
 pub fn message(topic: Str, key: Bytes, value: Bytes) -> KproducerMessage
-    todo("kafka-nv.kafkaproducer.message")
+    KproducerMessage { topic: topic, partition: -1, key: key, key_is_null: false,
+                       value: value, value_is_null: false, headers: [],
+                       timestamp_millis: -1 }
 
 // A record with no key, which is spread across the partitions.
 //
@@ -320,24 +769,34 @@ pub fn message(topic: Str, key: Bytes, value: Bytes) -> KproducerMessage
 // difference is whether this record is ordered against the others with
 // the same key.
 pub fn message_without_key(topic: Str, value: Bytes) -> KproducerMessage
-    todo("kafka-nv.kafkaproducer.message_without_key")
+    KproducerMessage { topic: topic, partition: -1, key: bytes.zeros(0),
+                       key_is_null: true, value: value, value_is_null: false,
+                       headers: [], timestamp_millis: -1 }
 
 // A tombstone: a key with a null value, which deletes the key on a
 // compacted topic.
 pub fn tombstone(topic: Str, key: Bytes) -> KproducerMessage
-    todo("kafka-nv.kafkaproducer.tombstone")
+    KproducerMessage { topic: topic, partition: -1, key: key, key_is_null: false,
+                       value: bytes.zeros(0), value_is_null: true, headers: [],
+                       timestamp_millis: -1 }
 
 // The same message aimed at one partition, bypassing the partitioner.
 //
 // For a caller that has computed the placement itself — a job that
 // shards by customer and already knows which shard this is.
 pub fn to_partition(m: KproducerMessage, partition: Int) -> KproducerMessage
-    todo("kafka-nv.kafkaproducer.to_partition")
+    KproducerMessage { topic: m.topic, partition: partition, key: m.key,
+                       key_is_null: m.key_is_null, value: m.value,
+                       value_is_null: m.value_is_null, headers: m.headers,
+                       timestamp_millis: m.timestamp_millis }
 
 // The same message with record headers.
 pub fn with_headers(m: KproducerMessage,
                     headers: [kafkarecords.KafkaRecordHeader]) -> KproducerMessage
-    todo("kafka-nv.kafkaproducer.with_headers")
+    KproducerMessage { topic: m.topic, partition: m.partition, key: m.key,
+                       key_is_null: m.key_is_null, value: m.value,
+                       value_is_null: m.value_is_null, headers: headers,
+                       timestamp_millis: m.timestamp_millis }
 
 // The same message stamped at an instant, in milliseconds since the
 // Unix epoch.
@@ -345,7 +804,10 @@ pub fn with_headers(m: KproducerMessage,
 // A caller replaying a log passes the original instant, which is what
 // makes the replay produce the same batches as the original run.
 pub fn at_time(m: KproducerMessage, unix_millis: Int) -> KproducerMessage
-    todo("kafka-nv.kafkaproducer.at_time")
+    KproducerMessage { topic: m.topic, partition: m.partition, key: m.key,
+                       key_is_null: m.key_is_null, value: m.value,
+                       value_is_null: m.value_is_null, headers: m.headers,
+                       timestamp_millis: unix_millis }
 
 // ── the producer: pure until `flush` ─────────────────────────────────
 
@@ -365,7 +827,8 @@ pub fn at_time(m: KproducerMessage, unix_millis: Int) -> KproducerMessage
 // ```
 pub fn producer(c: kafkaconn.Kconn, cluster: kafkaconn.KconnCluster,
                 config: KproducerConfig) -> Kproducer
-    todo("kafka-nv.kafkaproducer.producer")
+    Kproducer { conn: c, cluster: cluster, config: config, pending: [],
+                buffered_bytes: 0, oldest_batch_millis: 0, closed: false }
 
 // Buffer a record.  DOES NOT SEND.
 //
@@ -396,7 +859,30 @@ pub fn producer(c: kafkaconn.Kconn, cluster: kafkaconn.KconnCluster,
 // ```
 pub fn send(p: Kproducer,
             m: KproducerMessage) -> Result<KproducerAccepted, kafkaclienterror.KclientFault>
-    todo("kafka-nv.kafkaproducer.send")
+    if p.closed
+        return Err(kafkaclienterror.KclientClosed("the producer"))
+    let partition = partition_for(p, m)!
+    let r = record_of(m)
+    // A batch that is not open yet is opened at this record's own
+    // instant — see `open_instant` — and one that is keeps the instant
+    // it opened at.
+    var target = kafkarecords.batch(0, open_instant(m))
+    let existing = batch_for(p, m.topic, partition)
+    if let Some(b) = existing
+        target = b.batch
+    let grown = kafkarecords.append(target, r)
+    // The record's own encoding, which is what the ceiling is about: a
+    // record larger than a whole request could never be sent in one,
+    // and refusing it here is refusing it before a caller has queued a
+    // thousand records behind it.
+    let size = kafkarecords.record_size(grown,
+                   list.get(grown.records, list.len(grown.records) - 1))
+    if size > p.config.max_request_bytes
+        return Err(kafkaclienterror.KclientRecordTooLarge(size, p.config.max_request_bytes))
+    let filled = KproducerBatch { topic: m.topic, partition: partition, batch: grown }
+    let producer = with_pending(p, put_batch(p.pending, filled))
+    Ok(KproducerAccepted { producer: producer, queued: buffered_count(producer),
+                           must_flush: is_full(producer) })
 
 // Which partition a message would go to.
 //
@@ -421,11 +907,26 @@ pub fn send(p: Kproducer,
 // ```
 pub fn partition_for(p: Kproducer,
                      m: KproducerMessage) -> Result<Int, kafkaclienterror.KclientFault>
-    todo("kafka-nv.kafkaproducer.partition_for")
+    if m.partition >= 0
+        return Ok(m.partition)
+    let count = kafkaconn.partition_count(p.cluster, m.topic)
+    match count
+        // `-1` for the partition, because the snapshot did not name
+        // one: the fault is about the topic, and the refresh that fixes
+        // it is a metadata request for that topic.
+        None    => Err(kafkaclienterror.KclientNoLeader(m.topic, -1))
+        Some(n) =>
+            if n <= 0
+                Err(kafkaclienterror.KclientNoLeader(m.topic, -1))
+            else
+                Ok(partition_index(p, m, n))
 
 // How many records are buffered.
 pub fn buffered_count(p: Kproducer) -> Int
-    todo("kafka-nv.kafkaproducer.buffered_count")
+    var n = 0
+    for b in p.pending
+        n = n + list.len(b.batch.records)
+    n
 
 // How many bytes are buffered, as they would be encoded.
 //
@@ -433,20 +934,29 @@ pub fn buffered_count(p: Kproducer) -> Int
 // carry varint deltas whose width depends on the batch, so a producer
 // measuring against a ceiling has to ask the codec.
 pub fn buffered_bytes(p: Kproducer) -> Int
-    todo("kafka-nv.kafkaproducer.buffered_bytes")
+    p.buffered_bytes
 
 // How many partitions have something waiting.
 //
 // What a flush turns into produce requests: one per leader, each
 // covering every pending partition that leader holds.
 pub fn pending_partitions(p: Kproducer) -> Int
-    todo("kafka-nv.kafkaproducer.pending_partitions")
+    list.len(p.pending)
 
 // Whether a batch has reached `batch_max_bytes`.
 //
 // `[]`: a size question needs no clock.
 pub fn is_full(p: Kproducer) -> Bool
-    todo("kafka-nv.kafkaproducer.is_full")
+    // The total is a cheap necessary condition, and it keeps a codec
+    // from being asked to compress every batch on every question: no
+    // single batch can reach the ceiling unless all of them together
+    // do.
+    if p.buffered_bytes < p.config.batch_max_bytes
+        return false
+    for b in p.pending
+        if encoded_bytes(b.batch, p.conn.options.codecs) >= p.config.batch_max_bytes
+            return true
+    false
 
 // Whether anything should go out now.
 //
@@ -468,14 +978,31 @@ pub fn is_full(p: Kproducer) -> Bool
 //             println("${kafkaproducer.should_flush(p)}")         // false
 // ```
 pub fn should_flush(p: Kproducer) -> Bool [time]
-    todo("kafka-nv.kafkaproducer.should_flush")
+    if is_full(p)
+        return true
+    linger_elapsed(p, now_millis())
 
 // Whether the linger has elapsed, given the current instant.
 //
 // The pure half of `should_flush`, so a test can drive a producer
 // through an hour of lingers in a loop without a clock.
 pub fn linger_elapsed(p: Kproducer, now_millis: Int) -> Bool
-    todo("kafka-nv.kafkaproducer.linger_elapsed")
+    // Nothing buffered is nothing to send, whatever the instant.
+    if list.len(p.pending) == 0
+        return false
+    // A linger of zero says "send as soon as there is anything", which
+    // is a decision the caller made and not a measurement.
+    if p.config.linger_ms <= 0
+        return true
+    // A batch opened at the epoch holds no instants at all, so there is
+    // nothing to measure a wait from — see `open_instant`.  Answering
+    // "long ago" here would flush every producer whose records are
+    // unstamped on every question, which is the opposite of what a
+    // linger is for; the caller's own flush, or a full batch, is what
+    // sends those records.
+    if p.oldest_batch_millis <= 0
+        return false
+    now_millis - p.oldest_batch_millis >= p.config.linger_ms
 
 // Send everything buffered and collect the results.
 //
@@ -507,7 +1034,78 @@ pub fn linger_elapsed(p: Kproducer, now_millis: Int) -> Bool
 //                 Err(_) => println("the flush failed")
 // ```
 pub fn flush(p: Kproducer) -> Result<KproducerFlushed, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaproducer.flush")
+    if p.closed
+        return Err(kafkaclienterror.KclientClosed("the producer"))
+    // A flush of nothing is not a write of nothing.
+    if list.len(p.pending) == 0
+        return Ok(KproducerFlushed { producer: p, results: [] })
+
+    // Which leader holds each batch, and whether this connection is
+    // to it.  ONE CONNECTION IS ONE BROKER — the README's "A
+    // connection pool" says how a program keeps several, and that is
+    // the program's business — so a batch led elsewhere is reported
+    // with that leader's address instead of being written to a broker
+    // that would refuse it, and the caller connects where the leader
+    // is.
+    var outgoing: [KproducerBatch] = []
+    var kept: [KproducerBatch] = []
+    var results: [KproducerResult] = []
+    for b in p.pending
+        let leader = kafkaconn.leader_for(p.cluster, b.topic, b.partition)
+        match leader
+            None    =>
+                // No leader in the snapshot: refresh and flush again,
+                // which is why the batch stays pending — the fault is
+                // retriable and `keeps_pending` is what says so.
+                results = list.push(results, result_for(b, -1,
+                    Some(kafkaclienterror.KclientNoLeader(b.topic, b.partition))))
+                kept = list.push(kept, b)
+            Some(a) =>
+                if same_broker(a, p.conn.address)
+                    outgoing = list.push(outgoing, b)
+                else
+                    results = list.push(results, result_for(b, -1,
+                        Some(kafkaclienterror.KclientConnectFailed(a.host, a.port,
+                             "this producer's connection is to ${p.conn.address.host}:${p.conn.address.port}, and ${a.host}:${a.port} is the leader of ${b.topic}[${b.partition}]"))))
+                    kept = list.push(kept, b)
+
+    var conn = p.conn
+    if list.len(outgoing) > 0
+        let request = produce_request_for(outgoing, p.config)
+        var attempt = 0
+        var answered = false
+        var last: ?kafkaclienterror.KclientFault = None
+        while not answered and attempt <= p.config.retries
+            attempt = attempt + 1
+            match produce_attempt(conn, outgoing, p.config, request)
+                Ok(out) =>
+                    conn = out.conn
+                    answered = true
+                    for i in 0..list.len(outgoing)
+                        let b = list.get(outgoing, i)
+                        let r = list.get(out.results, i)
+                        results = list.push(results, r)
+                        if keeps_pending(r.error)
+                            kept = list.push(kept, b)
+                Err(f)  =>
+                    last = Some(f)
+                    // A wait only between two attempts: after the last
+                    // one there is nothing to back off for.
+                    if attempt <= p.config.retries
+                        pause_millis(p.config.retry_backoff_ms + p.config.retry_jitter_ms)
+        if not answered
+            // The request itself failed every attempt.  What that
+            // means per partition is nothing — a produce whose reply
+            // never came may or may not have been written — so every
+            // batch gets the request's own fault and a retriable one
+            // stays pending for a caller that flushes again.
+            for b in outgoing
+                results = list.push(results, result_for(b, -1, last))
+                if keeps_pending(last)
+                    kept = list.push(kept, b)
+
+    let producer = with_pending(p, kept)
+    Ok(KproducerFlushed { producer: producer, results: results })
 
 // Replace the producer's cluster snapshot.
 //
@@ -515,7 +1113,9 @@ pub fn flush(p: Kproducer) -> Result<KproducerFlushed, kafkaclienterror.KclientF
 // or a `flush` said the metadata was stale.  `[]`, because it is an
 // assignment.
 pub fn with_cluster(p: Kproducer, cluster: kafkaconn.KconnCluster) -> Kproducer
-    todo("kafka-nv.kafkaproducer.with_cluster")
+    Kproducer { conn: p.conn, cluster: cluster, config: p.config, pending: p.pending,
+                buffered_bytes: p.buffered_bytes,
+                oldest_batch_millis: p.oldest_batch_millis, closed: p.closed }
 
 // Throw away everything buffered.
 //
@@ -524,7 +1124,7 @@ pub fn with_cluster(p: Kproducer, cluster: kafkaconn.KconnCluster) -> Kproducer
 // Answers how many records were dropped, because a program that
 // discards data should be able to say how much.
 pub fn discard(p: Kproducer) -> KproducerDiscarded
-    todo("kafka-nv.kafkaproducer.discard")
+    KproducerDiscarded { producer: with_pending(p, []), dropped: buffered_count(p) }
 
 // A producer and what discarding cost.
 pub struct KproducerDiscarded
@@ -536,4 +1136,17 @@ pub struct KproducerDiscarded
 // A producer that is closed without flushing loses whatever it was
 // holding, so this does both and reports what the flush produced.
 pub fn close(p: Kproducer) -> Result<KproducerFlushed, kafkaclienterror.KclientFault> [net, time]
-    todo("kafka-nv.kafkaproducer.close")
+    let flushed = flush(p)
+    // The socket goes even when the flush refused: a producer whose
+    // close failed and leaked its connection is a worse outcome than a
+    // caller that has to read the fault and send again.
+    let _ = kafkaconn.close(p.conn)
+    match flushed
+        Ok(f)  =>
+            let producer = Kproducer { conn: f.producer.conn, cluster: f.producer.cluster,
+                                       config: f.producer.config, pending: f.producer.pending,
+                                       buffered_bytes: f.producer.buffered_bytes,
+                                       oldest_batch_millis: f.producer.oldest_batch_millis,
+                                       closed: true }
+            Ok(KproducerFlushed { producer: producer, results: f.results })
+        Err(f) => Err(f)

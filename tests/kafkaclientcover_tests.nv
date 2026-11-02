@@ -2,12 +2,14 @@
 // administrative surface including the part of it this release cannot
 // perform.
 //
-// RED ON PURPOSE, like every suite here.  The four suites beside this
-// one assert the design — the connection's two caches, the producer
-// that buffers, the consumer's two decisions, the membership state
-// machine.  This one covers `kafkaclienterror` and `kafkaadmin`, and
-// states in a test rather than only in a README that three
-// administrative writes answer a refusal by name.
+// The suites beside this one assert a module's design each — the
+// connection's two caches and its snapshot, the producer that buffers,
+// the consumer's two decisions, the membership state machine, the
+// arithmetic and the encodings by hand, and the socket half against a
+// fake broker.  This one covers
+// `kafkaclienterror` and `kafkaadmin`, and states in a test rather
+// than only in a README that three administrative writes answer a
+// refusal by name.
 
 use std.test
 use kafkaadmin

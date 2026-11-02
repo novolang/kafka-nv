@@ -1,15 +1,13 @@
 [package]
 name        = "kafka-nv"
-version     = "0.0.1"
-description = "An Apache Kafka client over kafka-codec-nv and std.net: connections with version negotiation and a metadata cache, a producer whose `send` only buffers and whose `flush` is the one call that touches a socket, a consumer with group membership, offset commit and an explicit reset policy, and the administrative reads a broker answers over Metadata and ListOffsets.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "An Apache Kafka client over kafka-codec-nv and std.net: connections with version negotiation and a metadata cache, a producer whose `send` only buffers and whose `flush` is the one call that touches a socket, a consumer with group membership, offset commit and an explicit reset policy, and the administrative reads a broker answers over Metadata and ListOffsets."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+# The implementation published over the 0.0.1 interface release.  The
+# pre-1.0 rule is that a breaking change bumps the MINOR number, so a
+# signature that moves is 0.2.0.
+stability   = "experimental"
 
 # `host`, and the split inside it is what the package is for.
 #
@@ -18,9 +16,10 @@ stability   = "draft"
 # member id, the generation, whether this member is the leader, the
 # subscription and assignment encodings, and the leader's assignment
 # computation — and not one of those needs a socket.  `kafkagroup.join`
-# and its three siblings are the only functions in that module that
-# declare `[net, time]`, because they are the ones that exchange the
-# state with a coordinator.
+# and its four siblings — `sync`, `heartbeat`, `commit_offsets` and
+# `fetch_offsets` — are the only functions in that module that declare
+# `[net, time]`, because they are the ones that exchange the state with
+# a coordinator.
 #
 # `kafkaproducer` is `[]` for everything except `flush`, `close` and
 # `should_flush`, and that is the package's load-bearing decision.
@@ -56,7 +55,7 @@ category    = "networking"
 tags        = ["kafka", "producer", "consumer", "consumer-group", "client", "messaging", "streaming", "native-port"]
 repository  = "https://github.com/novolang/kafka-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.9.0"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -75,11 +74,19 @@ novo        = ">= 0.9.0"
 # against a codec it does not have to re-verify.
 #
 # A PATH DEPENDENCY WHILE THE TWO ARE STAGED, and it becomes the
-# registry range `^0.0.1` at the publish: `^0.0.1` pins exactly 0.0.1,
-# which is the right pin for an interface release, and a path
-# dependency in a published tarball sends a consumer to a directory
-# that does not exist.  `novo pkg publish` refuses a path dependency
-# for that reason, so the publish dry-run for this package cannot pass
-# until kafka-codec-nv is on the registry and this line is rewritten.
-# The CHANGELOG's Known section says so.
-kafka-codec-nv = "^0.0.1"
+# registry range `^0.1.0` at the publish.  TWO changes, not one: the
+# range named here before kafka-codec-nv was implemented was `^0.0.1`,
+# and under the caret rule a `^0.0.x` range admits exactly that one
+# release — so it could not see 0.1.0 at all, and a path line alone
+# would not have fixed it.
+#
+# `^0.1.0` is the range to restore.  It is a real range rather than a
+# single-release pin: a `^0.1.x` caret moves, which is why kafka-codec-nv
+# itself resolves `crc-nv ^0.1.x` to a later patch.
+#
+# A path dependency in a published tarball sends a consumer to a
+# directory that does not exist, so `novo pkg publish` refuses one — and
+# the dry-run for this package therefore cannot reach its shard and
+# coverage stage.  See the CHANGELOG's Known section.
+kafka-codec-nv = { path = "../kafka-codec-nv" }
+# kafka-codec-nv = "^0.1.0"

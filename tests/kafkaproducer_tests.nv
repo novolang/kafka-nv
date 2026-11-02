@@ -1,14 +1,18 @@
 // kafkaproducer_tests.nv — the API suite for batching, and for the one
 // function in the module that touches a socket.
 //
-// RED ON PURPOSE: every assertion reaches `not implemented:
-// kafka-nv.kafkaproducer.<fn>`.
-//
 // THE POINT OF THIS SUITE IS THAT IT NEEDS NO CLUSTER.  `send` buffers
 // and answers a value, so the partitioner, the ceilings, the linger and
 // every refusal are assertable here.  That is what the `[]` rows on
 // this module buy, and it is why the only functions below that reach
 // for a connection are `flush` and `close`.
+//
+// The two tests that need a connection take it from a broker on port 1
+// and assert only when one answers, so a machine with nothing listening
+// still passes this file; `kafka_client_edge_tests` is where `flush` is
+// asserted unconditionally against a fake broker on a loopback
+// listener, both for a produce that is answered and for one that is
+// not.
 
 use std.test
 use kafkaconn
