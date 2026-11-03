@@ -230,6 +230,8 @@ declarations, the effect rows, the doc comments and the README are
   spelling: every literal is the bare name after a `use`. The filing
   carries the sighting as its third.
 
+This release requires novo 0.23.0 or later.
+
 ## [0.0.1] — 2026-09-17
 
 **The interface, published before anyone implements it.** Every public

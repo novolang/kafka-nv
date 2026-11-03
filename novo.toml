@@ -55,7 +55,7 @@ category    = "networking"
 tags        = ["kafka", "producer", "consumer", "consumer-group", "client", "messaging", "streaming", "native-port"]
 repository  = "https://github.com/novolang/kafka-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.20.2"
+novo        = ">= 0.23.0"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -88,5 +88,4 @@ novo        = ">= 0.20.2"
 # directory that does not exist, so `novo pkg publish` refuses one — and
 # the dry-run for this package therefore cannot reach its shard and
 # coverage stage.  See the CHANGELOG's Known section.
-kafka-codec-nv = { path = "../kafka-codec-nv" }
-# kafka-codec-nv = "^0.1.0"
+kafka-codec-nv = "^0.1.0"
