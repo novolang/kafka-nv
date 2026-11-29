@@ -1,6 +1,6 @@
 [package]
 name        = "kafka-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "An Apache Kafka client over kafka-codec-nv and std.net: connections with version negotiation and a metadata cache, a producer whose `send` only buffers and whose `flush` is the one call that touches a socket, a consumer with group membership, offset commit and an explicit reset policy, and the administrative reads a broker answers over Metadata and ListOffsets."
 license     = "Apache-2.0"
 
@@ -55,7 +55,7 @@ category    = "networking"
 tags        = ["kafka", "producer", "consumer", "consumer-group", "client", "messaging", "streaming", "native-port"]
 repository  = "https://github.com/novolang/kafka-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.3"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

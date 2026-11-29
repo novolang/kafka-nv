@@ -70,12 +70,6 @@ use kafkaresp
 fn protocol_version() -> Int
     0
 
-// The smaller of two numbers.
-fn smaller(a: Int, b: Int) -> Int
-    if a < b
-        return a
-    b
-
 // The one extra partition the first `extra` members of a topic get.
 //
 // `range` gives the partitions left over after the even split to the
@@ -182,7 +176,7 @@ fn assign_range(members: [KgroupMember],
             let per = count / list.len(subs)
             let extra = count % list.len(subs)
             for j in 0..list.len(subs)
-                let start = j * per + smaller(j, extra)
+                let start = j * per + math.min(j, extra)
                 let share = per + extra_share(j, extra)
                 var i = 0
                 while i < share
