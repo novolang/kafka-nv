@@ -3,13 +3,13 @@
 [crc-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.1"
-version = "0.1.6"
-hash = "9bd6208bf22869394a7c6bd43718a0bb02f3f7d83a6ea1d2ccb20a7ac7335f0f"
+req = "^0.2.0"
+version = "0.2.0"
+hash = "092fcadadf927ea046a8d5151882360d2ab4e45908a92141021998ad9cbb34b3"
 
 [kafka-codec-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.1.0"
-version = "0.1.0"
-hash = "83d733529f5e8e0ef04636aae98307d691d1a5d4372d4e083d4d6c158f5438c3"
+version = "0.1.2"
+hash = "f963372a98fd7e1f7ce9205b32a52f47a03014b83e3ca532d885d913fc76ec43"
